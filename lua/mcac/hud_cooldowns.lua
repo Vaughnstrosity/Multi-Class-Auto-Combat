@@ -345,8 +345,10 @@ function M.getTrackedCooldownItems()
                     end
                 end)
 
-                -- Check software timer if lastAAFiredAt exists (read-only; expired entries are ignored)
-                if rt.lastAAFiredAt and rt.lastAAFiredAt[nm] then
+                -- The game's timer wins. The software timer only fills in when the
+                -- game says "not ready" without a time (read-only; expired
+                -- entries are ignored)
+                if not isReady and timerSec <= 0.05 and rt.lastAAFiredAt and rt.lastAAFiredAt[nm] then
                     local elapsed = now - rt.lastAAFiredAt[nm]
                     if totalSec <= 0 and rt.aaCooldownTotal and rt.aaCooldownTotal[nm] then
                         totalSec = rt.aaCooldownTotal[nm]
@@ -880,7 +882,10 @@ end
 local function runUse(itm)
     local k = itm.useKind
     if k == 'skill' then rt.fireSkill(itm.name, itm.skillEntry)
-    elseif k == 'aa' then rt.fireAA(itm.name, itm.entry, currentTargetOrSelf())
+    elseif k == 'aa' then
+        -- a click asks now, not after the automatic retry wait
+        if rt.aaRetryAt then rt.aaRetryAt[itm.name] = nil end
+        rt.fireAA(itm.name, itm.entry, currentTargetOrSelf())
     elseif k == 'disc' then rt.fireDisc(itm.name, itm.entry, currentTargetOrSelf())
     elseif k == 'gem' then rt.castGem(itm.gemSlot, itm.entry)
     elseif k == 'item' then rt.useClickie(itm.entry)

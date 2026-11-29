@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.2'
+local VERSION           = '4.0.3'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -9571,7 +9571,10 @@ function UI.drawClassPicker()
                     end
                 end
             end
-            local newIdx = ImGui.Combo('##cls' .. i, currentIdx, CLASS_PICKER_OPTIONS)
+            -- tall enough for every class: the default popup stops at 8 rows,
+            -- which hid Bard and everything after it below the fold
+            local newIdx = ImGui.Combo('##cls' .. i, currentIdx, CLASS_PICKER_OPTIONS,
+                #CLASS_PICKER_OPTIONS, #CLASS_PICKER_OPTIONS)
             if newIdx ~= currentIdx then
                 -- Rebuild without holes: every consumer walks myClasses with
                 -- ipairs, so a nil in slot 1 or 2 silently hid the later classes.
@@ -18747,6 +18750,7 @@ function runtime.isGroupCureProbeReady(entry, name)
             return a.enabled == true and ready == true
                 and resourcesOk
                 and os.clock() >= (tonumber(runtime.lastCast['a' .. name]) or 0)
+                and os.clock() >= (tonumber(runtime.aaRetryAt and runtime.aaRetryAt[name]) or 0)
                 and not runtime.aaGroupBusy(name, a)
         end
     end
@@ -18973,7 +18977,8 @@ function runtime.resolveAllEnemiesTargetId(spellName, when, pct, cls, extra)
         hasDur = true
     elseif spellName and spellName ~= '' then
         pcall(function()
-            local sp = mq.TLO.Spell(spellName)
+            -- an AA or clickie name is not necessarily its spell's name
+            local sp = runtime.actionSpell and runtime.actionSpell(spellName, extra) or mq.TLO.Spell(spellName)
             if sp and sp() then
                 local dur = tonumber(sp.Duration()) or 0
                 if dur > 0 then hasDur = true end
@@ -19633,12 +19638,66 @@ mq.event('MCACNoMana', '#*#enough mana#*#', function() onFailureEvent('insuffici
 mq.event('MCACPetExists1', '#*#cannot have more than one pet#*#', function() onPetSummonRefused() end)
 mq.event('MCACPetExists2', '#*#already have a pet#*#', function() onPetSummonRefused() end)
 
-function runtime.castGem(i, g, id)
-    local isFD = isFeignDeathAbility(g and g.spell)
-    if not isFD and (isSitting() or isDucking()) then
+-- Remember what was sent at a spawn: cast count, time, and how long its effect
+-- should last. E: All Enemies rotation and max casts read these. `spell` is the
+-- action's spell when its name differs from the action's (AAs). Returns the
+-- duration in seconds.
+function runtime.noteNpcCast(id, name, spell)
+    if not id or id <= 0 or not name or name == '' then return 0 end
+    runtime.npcCastCounts = runtime.npcCastCounts or {}
+    runtime.npcCastCounts[id] = runtime.npcCastCounts[id] or {}
+    runtime.npcCastCounts[id][name] = (runtime.npcCastCounts[id][name] or 0) + 1
+
+    runtime.npcSpellLastCast = runtime.npcSpellLastCast or {}
+    runtime.npcSpellLastCast[id] = runtime.npcSpellLastCast[id] or {}
+    runtime.npcSpellLastCast[id][name] = os.clock()
+
+    local durSec = 0
+    pcall(function()
+        local sp = spell or mq.TLO.Spell(name)
+        durSec = math.floor((tonumber(sp.Duration() or 0) or 0) * 6)
+    end)
+    if durSec > 0 then
+        runtime.npcSpellApplied = runtime.npcSpellApplied or {}
+        runtime.npcSpellApplied[id] = runtime.npcSpellApplied[id] or {}
+        runtime.npcSpellApplied[id][name] = os.clock() + durSec
+    end
+    return durSec
+end
+
+-- Stand up for an action that is about to be sent. Call this only after every
+-- refusal check: the combat loop calls the fire functions for each enabled
+-- entry whose condition is true, so standing any earlier keeps the character
+-- from ever sitting while an entry is on cooldown or unaffordable.
+function runtime.standToAct(name)
+    if (isSitting() or isDucking()) and not isFeignDeathAbility(name) then
         mq.cmd('/stand')
         mq.delay(50)
     end
+end
+
+-- An instant AA or clickie that had to switch targets: put the previous target
+-- back and drop the cast tracker's hold on the recipient, or the casting branch
+-- of the main loop selects it again and nothing ever switches back. A cast bar
+-- that appeared anyway means the reported cast time was wrong, so the recipient
+-- stays targeted and is restored when the cast ends.
+function runtime.restoreAfterInstantCast(orig, id, wasCasting)
+    mq.delay(60)
+    if not wasCasting and isCasting() then
+        runtime.restoreTargetId = orig
+        return
+    end
+    if orig > 0 and mq.TLO.Target.ID() ~= orig then
+        mq.cmdf('/target id %d', orig)
+    elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
+        mq.cmd('/target clear')
+    end
+    castTracker.targetRequired = false
+    castTracker.targetReleased = true
+end
+
+function runtime.castGem(i, g, id)
+    local isFD = isFeignDeathAbility(g and g.spell)
     if castTracker.isLockedOut(g.spell, id, g.kind) then return false end
     local maxC = tonumber(g and g.max_casts) or 0
     if maxC > 0 and id and id > 0 then
@@ -19689,6 +19748,7 @@ function runtime.castGem(i, g, id)
         runtime.castPassesThrough and runtime.castPassesThrough(id, hostileTarget, sp))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id, g.when == 'ally is Dead') then return false end
+    runtime.standToAct(g.spell)
 
     local pauseAttack = isFD and wasAttacking
     if pauseAttack then
@@ -19736,24 +19796,7 @@ function runtime.castGem(i, g, id)
         runtime.recordGroupRezAttempt(id, g.spell)
     end
     if id and id > 0 and g and g.spell and g.spell ~= '' then
-        runtime.npcCastCounts = runtime.npcCastCounts or {}
-        runtime.npcCastCounts[id] = runtime.npcCastCounts[id] or {}
-        runtime.npcCastCounts[id][g.spell] = ((runtime.npcCastCounts[id][g.spell]) or 0) + 1
-
-        runtime.npcSpellLastCast = runtime.npcSpellLastCast or {}
-        runtime.npcSpellLastCast[id] = runtime.npcSpellLastCast[id] or {}
-        runtime.npcSpellLastCast[id][g.spell] = os.clock()
-
-        local durSec = 0
-        pcall(function()
-            local d = mq.TLO.Spell(g.spell).Duration() or 0
-            if d and tonumber(d) then durSec = math.floor(tonumber(d) * 6) end
-        end)
-        if durSec > 0 then
-            runtime.npcSpellApplied = runtime.npcSpellApplied or {}
-            runtime.npcSpellApplied[id] = runtime.npcSpellApplied[id] or {}
-            runtime.npcSpellApplied[id][g.spell] = os.clock() + durSec
-        end
+        local durSec = runtime.noteNpcCast(id, g.spell)
 
         local myPetId = 0
         pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
@@ -19800,18 +19843,52 @@ function runtime.castGem(i, g, id)
     return true
 end
 
+-- Did the game accept an /alt act? A cast bar appearing (cast-time AAs) or the
+-- reuse timer starting is the proof. Returns 'casting', 'timer', or nil when
+-- neither showed up in time.
+function runtime.awaitAAActivation(name, wasCasting, timeoutMs)
+    local state = nil
+    local function check()
+        if not wasCasting and isCasting() then
+            state = 'casting'
+        else
+            pcall(function()
+                if not mq.TLO.Me.AltAbilityReady(name)() then state = 'timer' end
+            end)
+        end
+        return state ~= nil
+    end
+    mq.delay(timeoutMs, check)
+    check()
+    return state
+end
+
+-- An AA that was sent and did not activate: retry after 3, 6, 12, 24, then
+-- every 30 seconds. Kept apart from runtime.lastCast so the Cooldown Monitor
+-- does not show it as being on cooldown.
+function runtime.noteAARefused(name)
+    runtime.aaRetryAt = runtime.aaRetryAt or {}
+    runtime.aaRefusals = runtime.aaRefusals or {}
+    local count = (runtime.aaRefusals[name] or 0) + 1
+    runtime.aaRefusals[name] = count
+    local wait = math.min(3 * 2 ^ (count - 1), 30)
+    runtime.aaRetryAt[name] = os.clock() + wait
+    if count == 3 or (ctrl and ctrl.debug_mode) then
+        print(string.format('\ay[MCAC]\ax AA "%s" did not activate (attempt %d) -- retrying in %d s.',
+            name, count, wait))
+    end
+end
+
 function runtime.fireAA(name, a, id)
     if not name or name == '' then return false end
     if type(name) == 'string' then name = name:match('^%s*(.-)%s*$') end
     if not name or name == '' then return false end
     local isFD = isFeignDeathAbility(name)
-    if not isFD and (isSitting() or isDucking()) then
-        mq.cmd('/stand')
-    end
     if castTracker.isLockedOut(name, id, a and a.kind) then return false end
     local key = 'a' .. name
     local now = os.clock()
     if runtime.lastCast[key] and now < (tonumber(runtime.lastCast[key]) or 0) then return false end
+    if now < (tonumber(runtime.aaRetryAt and runtime.aaRetryAt[name]) or 0) then return false end
     local aa = mq.TLO.Me.AltAbility(name)
     if not aa() then return false end
     local aaRank = tonumber(aa.Rank() or 0) or 0
@@ -19842,6 +19919,7 @@ function runtime.fireAA(name, a, id)
         runtime.castPassesThrough and runtime.castPassesThrough(id, hostileTarget, ok and sp or nil))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id) then return false end
+    runtime.standToAct(name)
     clearCursor()
 
     local pauseAttack = isFD and wasAttacking
@@ -19875,8 +19953,8 @@ function runtime.fireAA(name, a, id)
         castTracker.targetRequired = isDet or isTargetRequiredSpell(ok and sp or name) or selfCast
     end
     castTracker.castStartTime  = now
-    mq.cmdf('/alt act %d', aa.ID())
 
+    -- the AA's own reuse time (0 when the game reports none)
     local aaReuse = 0
     pcall(function()
         local aaObj = mq.TLO.AltAbility(name)
@@ -19884,34 +19962,62 @@ function runtime.fireAA(name, a, id)
             local mrt = aaObj.MyReuseTime and aaObj.MyReuseTime()
             local rt = aaObj.ReuseTime and aaObj.ReuseTime()
             aaReuse = tonumber(mrt or rt or 0) or 0
-            if aaReuse == 0 and aaObj.Spell and aaObj.Spell() then
-                -- Spell.RecastTime is in milliseconds (see parseSpellRecastTime);
-                -- treating it as seconds locked a 30 s AA out for ~8 hours.
-                aaReuse = parseSpellRecastTime(aaObj.Spell) or 0
-            end
         end
     end)
-    if aaReuse <= 0 then aaReuse = 60 end
+
+    local wasCasting = isCasting()
+    mq.cmdf('/alt act %d', aa.ID())
+
+    -- Do not assume it fired: the server can refuse an AA, and recording a
+    -- cooldown for one that never went off locks it out for the full reuse.
+    -- Only checkable when the AA has a reuse timer or a cast bar.
+    local state = nil
+    if aaReuse > 0 or castMs > 0 then
+        state = runtime.awaitAAActivation(name, wasCasting, 750)
+        if not state then
+            runtime.noteAARefused(name)
+            runtime.abortPendingCast(orig, id, keepHostile)
+            if not isFD and wasAttacking and not mq.TLO.Me.Combat() then
+                mq.cmd('/attack on')
+            end
+            return false, 'refused'
+        end
+    end
+    if runtime.aaRetryAt then runtime.aaRetryAt[name], runtime.aaRefusals[name] = nil, nil end
+
+    -- With a reuse timer the game decides when the AA is ready again; the
+    -- software lock only stops a double send (through the end of the cast bar,
+    -- since the server may start the timer only then). Without one, fall back
+    -- to the spell's recast (or 60 s) so the AA is not sent every tick.
+    local lockSec = 1.5 + math.max(castMs, 0) / 1000
+    if aaReuse <= 0 then
+        pcall(function()
+            if ok and sp and sp() then
+                -- Spell.RecastTime is in milliseconds (see parseSpellRecastTime);
+                -- treating it as seconds locked a 30 s AA out for ~8 hours.
+                aaReuse = parseSpellRecastTime(sp) or 0
+            end
+        end)
+        if aaReuse <= 0 then aaReuse = 60 end
+        lockSec = aaReuse
+    end
     if not runtime.lastAAFiredAt then runtime.lastAAFiredAt = {} end
     runtime.lastAAFiredAt[name] = now
     if not runtime.aaCooldownTotal then runtime.aaCooldownTotal = {} end
     runtime.aaCooldownTotal[name] = aaReuse
-    runtime.lastCast[key] = now + aaReuse
+    runtime.lastCast[key] = now + lockSec
     runtime.noteAAEffectStarted(name, now)
+    -- the same per-mob records spells and clickies keep
+    runtime.noteNpcCast(id, name, ok and sp or nil)
 
     print('\ag[MCAC]\ax AA fired: ' .. name)
     if orig ~= id and not keepHostile then
-        if castMs > 0 then
+        if castMs > 0 or state == 'casting' then
             runtime.restoreTargetId = orig
             castTracker.releaseTargetId = (not isDet) and orig or nil
             castTracker.releaseAttack = wasAttacking == true
         else
-            mq.delay(60)
-            if orig > 0 and mq.TLO.Target.ID() ~= orig then
-                mq.cmdf('/target id %d', orig)
-            elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
-                mq.cmd('/target clear')
-            end
+            runtime.restoreAfterInstantCast(orig, id, wasCasting)
         end
     end
     if not isFD and wasAttacking and not mq.TLO.Me.Combat() then
@@ -20180,15 +20286,13 @@ runtime.isSkillReady = function(name)
 end
 
 runtime.fireDisc = function(name, a, id)
-    if isSitting() or isDucking() then
-        mq.cmd('/stand')
-    end
     if not runtime.isDiscReady(name) then return false end
 
     local selfCast = (id == mq.TLO.Me.ID())
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
     if not selfCast and not runtime.setTarget(id) then return false end
+    runtime.standToAct(name)
     clearCursor()
     mq.cmdf('/disc %s', name)
 
@@ -20248,9 +20352,6 @@ end
 runtime.fireSkill = function(name, a, id)
     if not name or name == '' then return false end
     local isFD = isFeignDeathAbility(name)
-    if not isFD and (isSitting() or isDucking()) then
-        mq.cmd('/stand')
-    end
     if not runtime.isSkillReady(name) then return false end
 
     id = id or (a and runtime.resolveTargetId(a.target, a.cls, a.when, name, tonumber(a.pct) or 100)) or mq.TLO.Target.ID() or mq.TLO.Me.ID()
@@ -20258,6 +20359,7 @@ runtime.fireSkill = function(name, a, id)
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
     if not selfCast and id and id > 0 and not runtime.setTarget(id) then return false end
+    runtime.standToAct(name)
     clearCursor()
 
     -- Abilities like Begging, Pick Pockets, and Feign Death require auto-attack to be OFF to execute in EverQuest
@@ -20336,10 +20438,6 @@ runtime.useClickie = function(c, id)
     if not c or not c.name or c.name == '' then return false end
     local effName = (c.spell and c.spell ~= '') and c.spell or c.name
     if castTracker.isLockedOut(effName, id, c.kind) then return false end
-    if isSitting() or isDucking() then
-        mq.cmd('/stand')
-        mq.delay(50)
-    end
     local key = 'c_' .. c.name
     if (os.clock() - (tonumber(runtime.lastCast[key]) or 0)) < 1.5 then return false end
 
@@ -20371,6 +20469,7 @@ runtime.useClickie = function(c, id)
         runtime.castPassesThrough and runtime.castPassesThrough(id, hostileTarget, sp))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id) then return false end
+    runtime.standToAct(effName)
 
     local isDet = runtime.isDetrimentalAction(effName, c.target, c)
     castTracker.lastSpell      = effName
@@ -20401,33 +20500,12 @@ runtime.useClickie = function(c, id)
             return false
         end
     end
+    local wasCasting = isCasting()
     mq.cmdf('/useitem "%s"', c.name)
     runtime.lastCast[key] = os.clock()
     print('\ag[MCAC]\ax Clickie used: ' .. c.name .. (c.spell and (' (' .. c.spell .. ')') or ''))
 
-    if id and id > 0 then
-        local effSpell = (c.spell and c.spell ~= '' and c.spell) or effName
-        if effSpell and effSpell ~= '' then
-            runtime.npcCastCounts = runtime.npcCastCounts or {}
-            runtime.npcCastCounts[id] = runtime.npcCastCounts[id] or {}
-            runtime.npcCastCounts[id][effSpell] = ((runtime.npcCastCounts[id][effSpell]) or 0) + 1
-
-            runtime.npcSpellLastCast = runtime.npcSpellLastCast or {}
-            runtime.npcSpellLastCast[id] = runtime.npcSpellLastCast[id] or {}
-            runtime.npcSpellLastCast[id][effSpell] = os.clock()
-
-            local durSec = 0
-            pcall(function()
-                local d = mq.TLO.Spell(effSpell).Duration() or 0
-                if d and tonumber(d) then durSec = math.floor(tonumber(d) * 6) end
-            end)
-            if durSec > 0 then
-                runtime.npcSpellApplied = runtime.npcSpellApplied or {}
-                runtime.npcSpellApplied[id] = runtime.npcSpellApplied[id] or {}
-                runtime.npcSpellApplied[id][effSpell] = os.clock() + durSec
-            end
-        end
-    end
+    runtime.noteNpcCast(id, (c.spell and c.spell ~= '' and c.spell) or effName)
 
     local myPetId = 0
     pcall(function() myPetId = mq.TLO.Me.Pet.ID() or 0 end)
@@ -20451,17 +20529,40 @@ runtime.useClickie = function(c, id)
             castTracker.releaseTargetId = (not isDet) and orig or nil
             castTracker.releaseAttack = wasAttacking == true
         else
-            mq.delay(60)
-            if orig > 0 and mq.TLO.Target.ID() ~= orig then
-                mq.cmdf('/target id %d', orig)
-            elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
-                mq.cmd('/target clear')
-            end
+            runtime.restoreAfterInstantCast(orig, id, wasCasting)
         end
     end
     if castMs == 0 and wasAttacking and not mq.TLO.Me.Combat() then
         mq.cmd('/attack on')
     end
+    return true
+end
+
+-- "Boss" on a heal means "only while fighting a named". The recipient is an
+-- ally, so look at the current target and the Extended Target list instead.
+function runtime.namedFightActive()
+    local active = false
+    pcall(function()
+        local function named(id)
+            if not id or id <= 0 or not isHostileTarget(id) then return false end
+            local s = mq.TLO.Spawn(id)
+            return s() ~= nil and s.Named() == true
+        end
+        if named(mq.TLO.Target.ID()) then active = true; return end
+        for i = 1, (mq.TLO.Me.XTargetSlots() or 13) do
+            local xt = mq.TLO.Me.XTarget(i)
+            if xt() and named(xt.ID()) then active = true; return end
+        end
+    end)
+    return active
+end
+
+-- Burn, minimum XTarget and Boss restrictions of a loadout row.
+function runtime.healRowAllowed(e)
+    if e.burn_only and not ctrl.burn then return false end
+    local minXt = tonumber(e.min_xtar) or 1
+    if minXt > 1 and runtime.countNPCXtarget() < minXt then return false end
+    if e.boss_only and not runtime.namedFightActive() then return false end
     return true
 end
 
@@ -20484,7 +20585,7 @@ function runtime.processHealPriority()
         for i = 1, #loadout.gems do
             local g = loadout.gems[i]
             if g and g.spell and g.spell ~= '' then
-                if runtime.isHealAction(g.spell, g.target, g) then
+                if runtime.isHealAction(g.spell, g.target, g) and runtime.healRowAllowed(g) then
                     local pctVal = tonumber(g.pct) or 75
                     -- Cheap checks first: the HP-threshold condition rejects
                     -- almost every heal on almost every tick, so evaluate it
@@ -20560,7 +20661,7 @@ function runtime.processHealPriority()
             local name, a = e.name, e.entry
             if a.enabled and runtime.isHealAction(name, a.target, a) then
                 local aPct = tonumber(a.pct) or 50
-                if aPct > 0 and (not a.burn_only or ctrl.burn) and not runtime.aaGroupBusy(name, a) then
+                if aPct > 0 and runtime.healRowAllowed(a) and not runtime.aaGroupBusy(name, a) then
                     local id = runtime.resolveTargetId(a.target, a.cls, a.when, name, aPct, a)
                     if id and isSpawnAlive(id) then
                         local rangeOk = (id == mq.TLO.Me.ID()) or runtime.isTargetInRange(name, id, a)
@@ -20592,7 +20693,7 @@ function runtime.processHealPriority()
         for name, act in pairs(loadout.actions) do
             if act.enabled and runtime.isHealAction(name, act.target, act) then
                 local actPct = tonumber(act.pct) or 50
-                if actPct > 0 and (not act.burn_only or ctrl.burn) then
+                if actPct > 0 and runtime.healRowAllowed(act) then
                     local id = runtime.resolveTargetId(act.target, act.cls, act.when, name, actPct, act)
                     if id and isSpawnAlive(id) then
                         local rangeOk = (id == mq.TLO.Me.ID()) or runtime.isTargetInRange(name, id)
@@ -20623,7 +20724,7 @@ function runtime.processHealPriority()
             local effName = (c.spell and c.spell ~= '') and c.spell or c.name
             if (c.enabled ~= false) and runtime.isHealAction(effName, c.target, c) then
                 local cPct = tonumber(c.pct) or 60
-                if cPct > 0 and (not c.burn_only or ctrl.burn) then
+                if cPct > 0 and runtime.healRowAllowed(c) then
                     local id = runtime.resolveTargetId(c.target, 'ALL', c.when, effName, cPct, c)
                     if id and isSpawnAlive(id) then
                         local rangeOk = (id == mq.TLO.Me.ID()) or runtime.isTargetInRange(effName, id, c)
@@ -20655,7 +20756,7 @@ function runtime.processHealPriority()
         for name, d in pairs(loadout.discs) do
             if d.enabled and runtime.isHealAction(name, d.target, d) then
                 local dPct = tonumber(d.pct) or 30
-                if dPct > 0 and (not d.burn_only or ctrl.burn) then
+                if dPct > 0 and runtime.healRowAllowed(d) then
                     local id = runtime.resolveTargetId(d.target, d.cls, d.when, name, dPct, d)
                     if id and isSpawnAlive(id) then
                         local rangeOk = (id == mq.TLO.Me.ID()) or runtime.isTargetInRange(name, id)
@@ -25867,6 +25968,7 @@ local function combatTick()
     -- the first-listed AA its turn first; once it fires, its siblings see the
     -- effect timer and wait.
     if combatReady then
+        local wasCastingBeforeAAs = isCasting()
         for _, e in ipairs(runtime.sortedAAEntries()) do
             local name, a = e.name, e.entry
             local aPct = tonumber(a.pct)
@@ -25883,7 +25985,10 @@ local function combatTick()
                 end
                 if id and bossOk and conditionMet(a.when, aPct, name, id, a.cls, a.target, a) then
                     if not isDet or (isHostileTarget(id) and isTargetInRange(name, id, a)) then
-                        fireAA(name, a, id)
+                        local fired, why = fireAA(name, a, id)
+                        -- one refusal wait per pass; and a cast-time AA owns
+                        -- the target until its bar ends
+                        if why == 'refused' or (fired and not wasCastingBeforeAAs and isCasting()) then break end
                     end
                 end
             end

@@ -4,6 +4,17 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.3
+
+Bug-fix release from the first round of guild feedback.
+
+- **Sitting:** MCAC no longer stands you up for abilities that are on cooldown or otherwise not going to be used.
+- **Targeting:** instant AAs and item clicks (an All Enemies slow on an add, for example) switch back to your previous target.
+- **AA cooldowns:** an AA only counts as used once the game confirms it. One that fails to fire no longer shows a false cooldown; MCAC retries it with increasing delays (up to 30 s) and tells you on the third try.
+- **Heals:** Burn, Min XTarget and Boss now apply to heals. **A heal marked Burn will only be used during Burn mode**, so untick it if you want it all the time. Boss on a heal means "while fighting a named".
+- **Spell data:** many ports, summons, dispels and auras were wrongly tagged as heals. To get this fix, copy the new `config/mcac_data.lua` over the one in your MacroQuest config folder (this replaces any edits you made to it).
+- **Class picker:** the drop-down now shows every class, including Bard.
+
 ## 4.0.2
 
 Bug-fix release. Typed pet names (Settings -> Pet Names) reported "no pet of yours with that name" even though the pet was alive: the lookup depended on MQ's name search, which does not necessarily match the pet's CleanName. The typed name is now compared by exact CleanName only: Me.Pet and the tracked pets are checked first, then the name search, then a sweep of pet spawns.

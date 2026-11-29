@@ -1,5 +1,19 @@
 # MCAC Change Log
 
+## 2026-11-28
+
+- **4.0.3 -- Fix: MCAC no longer stands you up when nothing is going to be used (`lua/mcac/init.lua`).** Spells, AAs, clickies, discs and skills sent `/stand` before their readiness checks, so an entry that was on cooldown or otherwise refused still broke sitting every loop. `/stand` is now sent only after every check has passed and the target is selected (`runtime.standToAct`).
+
+- **4.0.3 -- Fix: instant AAs and clickies return to your previous target (`lua/mcac/init.lua`).** With All Enemies, an instant slow or debuff on an add left the add targeted. The previous target is now restored right away (`runtime.restoreAfterInstantCast`); a cast with a cast bar still holds its target until the bar ends. AAs now also record per-mob cast counts and applied debuffs, and All Enemies takes an AA's or clickie's duration from its underlying spell.
+
+- **4.0.3 -- Fix: AAs shown on cooldown although they never fired (`lua/mcac/init.lua`, `lua/mcac/hud_cooldowns.lua`).** An AA with a reuse timer or cast time now counts as fired only once the timer starts or the cast bar appears (waits up to 0.75 s). An unconfirmed AA records no cooldown and is retried after 3, 6, 12, 24, then every 30 s, with a chat message on the third attempt (every attempt in debug mode); using it from the Cooldown Monitor skips the wait. The Cooldown Monitor's own timer only fills in when the game reports no remaining time. AAs with neither a reuse timer nor a cast time behave as before.
+
+- **4.0.3 -- Fix: Burn, Min XTarget and Boss now apply to heals (`lua/mcac/init.lua`).** The healing priority pass ignored these restrictions in part or entirely. All heal spells, AAs, actions, clickies and discs now honor them (`runtime.healRowAllowed`). **A heal marked Burn is only used during Burn mode.** On a heal, Boss means "while a named is your target or on your Extended Target list".
+
+- **4.0.3 -- Fix: ports, summons, dispels, auras and other non-heals tagged as heals (`config/mcac_data.lua`).** 438 spell names were retagged (`util`, `pet` or `buff`), so they are no longer handled as heals. The data file is read from your MacroQuest config folder first: copy the new `mcac_data.lua` there to get this, which replaces any edits you made to it.
+
+- **4.0.3 -- Fix: Bard and the classes after it hidden in the class picker (`lua/mcac/init.lua`).** The drop-down showed only its first rows; it now lists every class without scrolling.
+
 ## 2026-11-24
 
 - **4.0.2 -- Fix: typed pet names reported "no pet of yours with that name" although the pet was alive (`lua/mcac/init.lua`).** The lookup relied on MQ's `pet name "<word>"` spawn search as a pre-filter, and MQ matches that term against its own name field, not necessarily the pet's `CleanName`, so a miss there meant the pet was never compared at all. The typed name is compared by exact (case-insensitive) `CleanName` only: `Me.Pet` and every tracked pet ID are checked first without any search, then the name search, then a sweep of pet spawns (at most every 3 s per name while the pet is not found).
