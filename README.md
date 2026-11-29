@@ -18,6 +18,8 @@ MCAC is a fork of [Triune AutoCombat](https://github.com/gennro/TriuneAutocombat
 
 MCAC opens by itself when you log in. If you close it, type `/ac` or `/lua run mcac`.
 
+**Optional plugins:** if your MacroQuest has **MQ2Memorize** or **MQ2Pets**, MCAC loads and uses them (memorizing with `/mem`, and pet classes set with `/pets assign "pet name" "class"`). Without them it does both jobs itself.
+
 > Windows users: add your MacroQuest folder as an antivirus exception before running it.
 
 ---
@@ -25,7 +27,7 @@ MCAC opens by itself when you log in. If you close it, type `/ac` or `/lua run m
 ## First run
 
 1. **Check your classes.** The main window shows the classes it detected. Click **Re-detect** if they are wrong. On a server where a character can have more (or fewer) than three classes, set **Number of classes** (1-16) under Settings -> General Settings -> Character Classes & Loadout; the class slots and every per-class list adjust to match.
-2. **Set up what to cast.** Go through the tabs: **Spell Gems** (spells), **Abilities** (kick, bash, backstab...), **AAs**, **Disciplines** and **Clickies**. Each entry gets a simple rule for when to fire it, such as *Target HP < 90%*, *My HP < 40%*, *Missing Buff* or *Always*. **Import Bar** fills the spell list from whatever you have memorized.
+2. **Set up what to cast.** Go through the tabs: **Spell Gems** (spells), **Abilities** (kick, bash, backstab...), **AAs**, **Disciplines** and **Clickies**. Each entry gets a simple rule for when to fire it, such as *Target HP < 90%*, *My HP < 40%*, *Missing Buff* or *Always*. The **Only / And / Or** box adds a second rule, for example And *My Mana >= 40%*, and spells and AAs can be limited to a number of casts per target. **Import Bar** fills the spell list from whatever you have memorized.
 3. In **Spell Gems**, mark emergency heals, lifetaps, or other spells **High Priority** to check them after Abilities and Disciplines but before Clickies. Other spells remain after Clickies; the overall action-category order stays fixed.
 4. **Pick a mode** on the **Control** tab and click **Start** (or type `/ac run`).
 
@@ -158,6 +160,6 @@ A plugin is one Lua file in `lua/mcac/` that returns a table with an `id`, a `na
 
 ## Version
 
-Current version: **4.0.3**
+Current version: **4.0.4**
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.

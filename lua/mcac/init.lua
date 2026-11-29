@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.3'
+local VERSION           = '4.0.4'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -968,12 +968,21 @@ local COMBO_OPTIONS = {
     FRIENDLY = { 'Myself', 'Main Assist', 'Tank', 'Lowest-HP Ally', 'Me, then Group', 'Group, then Me', 'Whole Group', 'Pet' },
     ENEMY    = { 'Current Target', 'Assist Target', 'Nearest Add', 'Unmezzed Add', 'All Enemies' },
     TARGETS  = {},
-    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'my HP <=', 'my Mana <=', 'missing buff', 'missing pet',
+    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'my HP <=', 'my HP >=', 'my Mana <=', 'my Mana >=', 'missing buff', 'missing pet',
         'has Poison', 'has Disease', 'has Poison/Disease', 'has Curse', 'has Corruption', 'Aggro on Me', 'my Aggro >=',
         'ally is Dead', 'add is loose', 'twist while fighting', 'in combat',
         'always' }
 }
 do
+    -- second trigger of a row; the placeholder leaves it unused
+    COMBO_OPTIONS.TRIGGER_JOINS = { 'Only', 'And', 'Or' }
+    COMBO_OPTIONS.SECOND_WHENS = { '(choose)' }
+    for _, w in ipairs(COMBO_OPTIONS.WHENS) do
+        -- these three only make sense as the first trigger
+        if w ~= 'always' and w ~= 'twist while fighting' and w ~= 'ally is Dead' then
+            COMBO_OPTIONS.SECOND_WHENS[#COMBO_OPTIONS.SECOND_WHENS + 1] = w
+        end
+    end
     for _, t in ipairs(COMBO_OPTIONS.FRIENDLY) do COMBO_OPTIONS.TARGETS[#COMBO_OPTIONS.TARGETS + 1] = 'F: ' .. t end
     for _, t in ipairs(COMBO_OPTIONS.ENEMY) do COMBO_OPTIONS.TARGETS[#COMBO_OPTIONS.TARGETS + 1] = 'E: ' .. t end
 end
@@ -1729,6 +1738,7 @@ local function prunePetTracking(throttled)
     -- Classes with a typed pet name are re-pinned / cleared by name first
     -- (self-throttled; defined below trackPet).
     if runtime.syncNamedPets then runtime.syncNamedPets() end
+    if runtime.syncPluginPets then runtime.syncPluginPets() end
     local changed = false
     local seen = {}
     for _, c in ipairs(myClasses) do
@@ -1834,6 +1844,109 @@ function runtime.syncNamedPets(force)
             end
         else
             petState.namedStatus[cls] = nil
+        end
+    end
+    if changed then petState.petsCache = nil end
+end
+
+-- ---------------------------------------------------------------------------
+-- Optional plugins: used while they are loaded, otherwise MCAC does the job
+-- itself as it always has.
+-- ---------------------------------------------------------------------------
+runtime.OPTIONAL_PLUGINS = {
+    { name = 'MQ2Memorize', with = 'spells are memorized with /mem',
+        without = 'spells are memorized through the spellbook window' },
+    { name = 'MQ2Pets', with = 'pet classes assigned with /pets assign are used',
+        without = 'pets are tracked by MCAC alone' },
+}
+
+function runtime.pluginLoaded(name)
+    local loaded = false
+    pcall(function()
+        local p = mq.TLO.Plugin(name)
+        loaded = p.IsLoaded() == true
+    end)
+    return loaded
+end
+
+-- Called once at startup. "noauto" leaves the player's MacroQuest.ini alone.
+function runtime.loadOptionalPlugins()
+    for _, p in ipairs(runtime.OPTIONAL_PLUGINS) do
+        if not runtime.pluginLoaded(p.name) then
+            mq.cmdf('/plugin %s load noauto', p.name)
+            mq.delay(1500, function() return runtime.pluginLoaded(p.name) end)
+        end
+        if runtime.pluginLoaded(p.name) then
+            print(string.format('\ag[MCAC]\ax %s is loaded -- %s.', p.name, p.with))
+        else
+            print(string.format('\ay[MCAC]\ax %s is not available -- %s.', p.name, p.without))
+        end
+    end
+end
+
+-- spawn id -> class for the pets MQ2Pets knows a caster class for. Empty when
+-- the plugin is not loaded or nothing has been assigned.
+function runtime.pluginPetClasses()
+    local now = os.clock()
+    local cache = runtime.pluginPetCache
+    if cache and (now - cache.at) < 0.5 then return cache.byId end
+    local byId = {}
+    if runtime.pluginLoaded and runtime.pluginLoaded('MQ2Pets') then
+        local count = 0
+        pcall(function() count = tonumber(mq.TLO.Pets.Count()) or 0 end)
+        for i = 1, count do
+            pcall(function()
+                local pet = mq.TLO.Pets(i)
+                local id = tonumber(pet.ID()) or 0
+                local cls = toCanonicalClassAbbr(pet.CasterClass())
+                if id > 0 and cls and petState.PET_CLASSES[cls] then byId[id] = cls end
+            end)
+        end
+    end
+    runtime.pluginPetCache = { at = now, byId = byId }
+    return byId
+end
+
+-- Trio class whose pet name was typed in MCAC as `name`, or nil.
+function runtime.typedPetOwner(name)
+    local lower = string.lower(tostring(name or ''))
+    if lower == '' or not runtime.manualPetName then return nil end
+    for _, c in ipairs(myClasses) do
+        local typed = runtime.manualPetName(c)
+        if typed and string.lower(typed) == lower then return c end
+    end
+    return nil
+end
+
+-- Pins pets to classes the way MQ2Pets has them. A class with a pet name typed
+-- in MCAC keeps going by that name.
+function runtime.syncPluginPets()
+    local byId = runtime.pluginPetClasses()
+    if next(byId) == nil then return end
+    local changed = false
+    for cls, id in pairs(petState.myPets) do
+        if byId[id] and byId[id] ~= cls and not runtime.manualPetName(cls) then
+            petState.myPets[cls] = nil
+            changed = true
+        end
+    end
+    for _, cls in ipairs(myClasses) do
+        local cur = petState.myPets[cls]
+        if not runtime.manualPetName(cls) and not (cur and byId[cur] == cls) then
+            local found, n = nil, 0
+            for id, assigned in pairs(byId) do
+                local holder = petTrackedCls(id)
+                if assigned == cls and not (holder and runtime.manualPetName(holder))
+                    and isSpawnAlive(id) and isSpawnMyPet(id) then
+                    found = id
+                    n = n + 1
+                end
+            end
+            -- two pets assigned to one class say nothing about which is primary
+            if n == 1 then
+                trackPet(cls, found, false)
+                changed = true
+            end
         end
     end
     if changed then petState.petsCache = nil end
@@ -1977,6 +2090,18 @@ function runtime.detectPetClassFromSpawn(s)
         cname = string.lower(s.CleanName() or '')
         race = string.lower(s.Race() or '')
     end)
+    if runtime.pluginPetClasses then
+        local sid = 0
+        pcall(function() sid = s.ID() or 0 end)
+        local assigned = runtime.pluginPetClasses()[sid]
+        if assigned then
+            local typedOwner = runtime.typedPetOwner(cname)
+            if typedOwner then return typedOwner end
+            -- assigned to a class that cannot take it: no guessing either
+            if runtime.trioPetClass(assigned) and not runtime.manualPetName(assigned) then return assigned end
+            return nil
+        end
+    end
     local learned = runtime.petNameOwner(cname)
     if learned then return learned end
     -- Archetype guesses never claim a pet for a class whose pet has a typed
@@ -2009,6 +2134,8 @@ end
 -- and must not override what the summon itself just showed.
 function runtime.petNotClaimedByOther(pid, cls, nameOnly)
     if not pid or pid <= 0 then return false end
+    local assigned = runtime.pluginPetClasses and runtime.pluginPetClasses()[pid]
+    if assigned then return (runtime.typedPetOwner(spawnCleanName(pid)) or assigned) == cls end
     local owner = runtime.petNameOwner(spawnCleanName(pid))
     if owner and owner ~= cls then return false end
     if nameOnly then return true end
@@ -2044,6 +2171,9 @@ function runtime.petEligibleForCls(pid, cls, mePetId)
     -- 1. A class with a typed pet name only ever gets the pet that carries it.
     local typed = runtime.manualPetName and runtime.manualPetName(cls)
     if typed then return string.lower(nm) == string.lower(typed) end
+    -- MQ2Pets' assignment decides, after any name typed in MCAC.
+    local assigned = runtime.pluginPetClasses and runtime.pluginPetClasses()[pid]
+    if assigned then return (runtime.typedPetOwner(nm) or assigned) == cls end
     -- 2. A name another class (typed or learned) owns is never this class's.
     local owner = runtime.petNameOwner(nm)
     if owner then return owner == cls end
@@ -4319,6 +4449,68 @@ function runtime.unmemGem(slot)
     return not stillInGem or stillInGem == '' or stillInGem == 'NULL'
 end
 
+-- Memorizes through MQ2Memorize. true = done, false = interrupted by combat,
+-- nil = plugin not usable or it did not deliver: use the spellbook window.
+function runtime.memWithPlugin(slot, spellName, cleanName, bookSlot)
+    if not (runtime.pluginLoaded and runtime.pluginLoaded('MQ2Memorize')) then return nil end
+    if (runtime.memPluginFails or 0) >= 2 then return nil end
+    local isDucked, isMoving = false, false
+    pcall(function() isDucked = mq.TLO.Me.Ducking() end)
+    if mq.TLO.Me.Sitting() or isDucked then
+        mq.cmd('/stand')
+        mq.delay(400)
+    end
+    pcall(function() isMoving = mq.TLO.Me.Moving() end)
+    if isMoving then return nil end
+
+    local function inGem() return isGemMatching(slot, cleanName) or isGemMatching(slot, spellName) end
+    local function windowOpen(name)
+        local isOpen = false
+        pcall(function() isOpen = mq.TLO.Window(name).Open() == true end)
+        return isOpen
+    end
+    local function tidyUp()
+        if windowOpen('SpellBookWnd') then mq.cmd('/notify SpellBookWnd SBW_DoneButton leftmouseup') end
+        clearCursor()
+    end
+
+    -- the plugin looks the spell up by its exact spellbook name
+    local bookName = nil
+    pcall(function() bookName = mq.TLO.Me.Book(bookSlot).Name() end)
+    mq.cmdf('/mem "%s" gem%d', bookName or cleanName, slot)
+
+    local waited, idle, started = 0, 0, false
+    while not inGem() and waited < 20000 do
+        mq.delay(100)
+        waited = waited + 100
+        if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
+            tidyUp()
+            return false
+        end
+        if windowOpen('SpellBookWnd') or windowOpen('CastingWindow') then
+            started, idle = true, 0
+        else
+            idle = idle + 100
+        end
+        -- never began, or began and has given up
+        if (not started and waited >= 3000) or (started and idle >= 2000) then break end
+    end
+
+    if inGem() then
+        runtime.memPluginFails = 0
+        mq.delay(400)
+        tidyUp()
+        print(string.format('\ag[MCAC]\ax Memorized "%s" -> gem %d', cleanName, slot))
+        return true
+    end
+    runtime.memPluginFails = (runtime.memPluginFails or 0) + 1
+    tidyUp()
+    mq.delay(300)
+    print(string.format('\ay[MCAC]\ax MQ2Memorize did not memorize "%s" -- using the spellbook window.%s', cleanName,
+        runtime.memPluginFails >= 2 and ' Not using the plugin again until MCAC is restarted.' or ''))
+    return nil
+end
+
 function runtime.tryMem(slot, spellName, bypassCheck)
     if not slot or slot < 1 or not spellName or spellName == '' then return false end
     local cleanName = cleanSpellName(spellName)
@@ -4354,6 +4546,11 @@ function runtime.tryMem(slot, spellName, bypassCheck)
             runtime.unmemGem(s)
             break
         end
+    end
+    -- MQ2Memorize, when loaded, does the spellbook work itself
+    if runtime.memWithPlugin then
+        local done = runtime.memWithPlugin(slot, spellName, cleanName, bookSlot)
+        if done ~= nil then return done end
     end
 
     -- 2. Unmemorize target slot if occupied
@@ -7037,6 +7234,10 @@ end
 -- lightweight signature of the loadout, for auto-save change detection
 local function loadoutSig()
     local p = { table.concat(myClasses or {}, ','), tostring(lvlMin), tostring(lvlMax) }
+    local function trig(e)
+        return '~' .. tostring(e.trigger_join) .. '~' .. tostring(e.when2)
+            .. '~' .. tostring(e.pct2) .. '~' .. tostring(e.min_hp2)
+    end
     if loadout.gems then
         for i, g in ipairs(loadout.gems) do
             if type(g) == 'table' then
@@ -7066,7 +7267,8 @@ local function loadoutSig()
                     '~' ..
                     tostring(g.keep_singing) ..
                     '~' ..
-                    tostring(g.ignore_immune)
+                    tostring(g.ignore_immune) ..
+                    trig(g)
             end
         end
     end
@@ -7081,6 +7283,7 @@ local function loadoutSig()
                 tostring(a.enabled) .. '~' .. tostring(a.target) .. '~' .. tostring(a.when) .. '~' .. tostring(a.pct)
                 .. '~' .. tostring(a.boss_only) .. '~' .. tostring(a.burn_only) .. '~' .. tostring(a.priority)
                 .. '~' .. tostring(a.min_xtar) .. '~' .. tostring(a.excl) .. '~' .. tostring(a.ignore_immune)
+                .. '~' .. tostring(a.max_casts) .. trig(a)
         end
     end
     local dkeys = {}
@@ -7093,7 +7296,7 @@ local function loadoutSig()
                 '~' ..
                 tostring(d.enabled) .. '~' .. tostring(d.target) .. '~' .. tostring(d.when) .. '~' .. tostring(d.pct)
                 .. '~' .. tostring(d.boss_only) .. '~' .. tostring(d.burn_only) .. '~' .. tostring(d.priority)
-                .. '~' .. tostring(d.min_xtar)
+                .. '~' .. tostring(d.min_xtar) .. trig(d)
         end
     end
     local actkeys = {}
@@ -7106,7 +7309,7 @@ local function loadoutSig()
                 '~' ..
                 tostring(act.enabled) .. '~' .. tostring(act.autoskill) .. '~' .. tostring(act.target) .. '~' .. tostring(act.when) .. '~' .. tostring(act.pct)
                 .. '~' .. tostring(act.boss_only) .. '~' .. tostring(act.burn_only) .. '~' .. tostring(act.priority)
-                .. '~' .. tostring(act.min_xtar)
+                .. '~' .. tostring(act.min_xtar) .. trig(act)
         end
     end
     -- Clickies are an ordered list (priority = position), so walk it in order.
@@ -7114,7 +7317,7 @@ local function loadoutSig()
         for i, c in ipairs(loadout.clickies) do
             if type(c) == 'table' then
                 p[#p + 1] = 'clk' .. tostring(i) .. '~' .. tostring(c.name) .. '~' .. tostring(c.enabled) .. '~' .. tostring(c.target)
-                    .. '~' .. tostring(c.when) .. '~' .. tostring(c.pct) .. '~' .. tostring(c.min_xtar) .. '~' .. tostring(c.burn_only) .. '~' .. tostring(c.ignore_immune)
+                    .. '~' .. tostring(c.when) .. '~' .. tostring(c.pct) .. '~' .. tostring(c.min_xtar) .. '~' .. tostring(c.burn_only) .. '~' .. tostring(c.ignore_immune) .. trig(c)
             end
         end
     end
@@ -9640,6 +9843,9 @@ function UI.drawPetNames()
     accent(GOLD, 'Pet Names:')
     ImGui.TextDisabled('Type each pet class\'s pet name (names persist across resummons). The pet is then found by name,')
     ImGui.TextDisabled('so it stays on the right class through resummons, zoning and restarts. Leave blank to auto-detect.')
+    if runtime.pluginLoaded and runtime.pluginLoaded('MQ2Pets') then
+        ImGui.TextDisabled('MQ2Pets is loaded: classes set with /pets assign are used too. A name typed here wins.')
+    end
     runtime.petNameEdit = runtime.petNameEdit or {}
     for _, cls in ipairs(myClasses) do
         if petState.PET_CLASSES[cls] then
@@ -9781,6 +9987,9 @@ UI.HELP_CONDITIONS = {
         { when = 'target HP between',    desc = 'Casts only when target HP is between the configured minimum HP and percentage threshold (e.g. DoTs between 20% and 90%).' },
         { when = 'my HP <=',             desc = 'Casts when your own character\'s HP percentage drops to or below threshold (heals, defensives, Feign Death, Mend).' },
         { when = 'my Mana <=',           desc = 'Casts when your character\'s Mana percentage drops to or below threshold (Cannibalize, mana taps, rods).' },
+        { when = 'my HP >=',             desc = 'Casts while your own character\'s HP is at or above the threshold.' },
+        { when = 'my Mana >=',           desc = 'Casts while your Mana is at or above the threshold. As a second trigger it gives a line its own minimum mana.' },
+        { when = 'And / Or',             desc = 'The box after a trigger adds a second one: And needs both to be true, Or needs either. Only uses the first alone.' },
         { when = 'missing buff',         desc = 'Casts only when the target does not currently have this buff or debuff active.' },
         { when = 'missing pet',          desc = 'Casts to summon a class pet when your pet is dead or missing.' },
         { when = 'has Poison',           desc = 'Casts cure spells when the target is afflicted with poison counters.' },
@@ -9972,6 +10181,54 @@ end
 
 -- Row-rendering for the Spell Gems tab (Compact layout).
 -- UI: spell/gem list editor
+-- Optional second trigger of a row, joined to the first with And / Or.
+function UI.drawSecondTrigger(entry)
+    local joins = COMBO_OPTIONS.TRIGGER_JOINS
+    local curJoin = entry.trigger_join or 'Only'
+    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(52))
+    local join = joins[ImGui.Combo('##trigjoin', idxOf(joins, curJoin), joins)] or curJoin
+    if ImGui.IsItemHovered() then
+        UI.setTooltip('Only: use the first trigger alone.\nAnd: both triggers must be true.\nOr: either trigger is enough.')
+    end
+    if join ~= curJoin then
+        entry.trigger_join = (join ~= 'Only') and join or nil
+        runtime.saveLoadout(true)
+    end
+    if join == 'Only' then return end
+
+    local whens = COMBO_OPTIONS.SECOND_WHENS
+    local curWhen = entry.when2 or whens[1]
+    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(116))
+    local when = whens[ImGui.Combo('##trig2', idxOf(whens, curWhen), whens)] or curWhen
+    if ImGui.IsItemHovered() then
+        UI.setTooltip('Second trigger. For a per-line minimum mana pick And, then my Mana >=.')
+    end
+    if when ~= curWhen then
+        entry.when2 = when
+        entry.pct2 = runtime.defaultTriggerPct(when)
+        runtime.saveLoadout(true)
+    end
+    if when == whens[1] then return end
+
+    local curPct = tonumber(entry.pct2) or runtime.defaultTriggerPct(when)
+    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(57))
+    local pct = ImGui.SliderInt('##trigpct2', curPct, 1, 100, '%d%%')
+    if ImGui.IsItemHovered() then UI.setTooltip(string.format('Second trigger threshold: %d%%.', pct)) end
+    if pct ~= curPct then
+        entry.pct2 = pct
+        runtime.saveLoadout(true)
+    end
+    if when == 'target HP between' then
+        local curMin = tonumber(entry.min_hp2) or 20
+        ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(48))
+        local minHp = ImGui.SliderInt('##trigmin2', curMin, 0, 100, '%d%%>')
+        if minHp ~= curMin then
+            entry.min_hp2 = minHp
+            runtime.saveLoadout(true)
+        end
+    end
+end
+
 function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
     if allowBurn == nil then allowBurn = true end
     local maxGems = getNumGems()
@@ -10160,6 +10417,8 @@ function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
                                 UI.setTooltip(string.format('Min Target HP%%: %d%% (Cast when target is between %d%% and %d%% HP).', newMinHp, newMinHp, newPct))
                             end
                         end
+
+                        UI.drawSecondTrigger(g)
 
                         -- Bard: keep singing vs sing once and resing on drop
                         if cls == 'Brd' then
@@ -10609,6 +10868,7 @@ function UI.drawClickieTab()
                         UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this clickie).', cpVal))
                     end
                 end
+                UI.drawSecondTrigger(c)
 
                 ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                 local curXt = tonumber(c.min_xtar) or 1
@@ -10804,6 +11064,7 @@ function UI.drawAbilitiesTab()
                                 UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this ability).', spVal))
                             end
                         end
+                        UI.drawSecondTrigger(entry)
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                         local curXt = tonumber(entry.min_xtar) or 1
                         if curXt < 1 then curXt = 1 end
@@ -10980,6 +11241,7 @@ function UI.drawAATab()
                                             UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this ability).', newPct))
                                         end
                                     end
+                                    UI.drawSecondTrigger(entry)
                                     ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                                     local curXt = tonumber(entry.min_xtar) or 1
                                     if curXt < 1 then curXt = 1 end
@@ -10990,6 +11252,23 @@ function UI.drawAATab()
                                     if ImGui.IsItemHovered() then
                                         ImGui.SetTooltip(
                                             'Minimum number of active NPCs on XTarget required for this AA to fire.')
+                                    end
+                                    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(48))
+                                    local aaCastOpts = { 'Unl', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10' }
+                                    local curMc = tonumber(entry.max_casts) or 0
+                                    if curMc < 0 or curMc > 10 then curMc = 0 end
+                                    local mci = ImGui.Combo('##aamc', curMc + 1, aaCastOpts)
+                                    local newMc = (mci == 1) and 0 or (mci - 1)
+                                    if newMc ~= curMc then
+                                        entry.max_casts = newMc
+                                        runtime.saveLoadout(true)
+                                    end
+                                    if ImGui.IsItemHovered() then
+                                        if newMc == 0 then
+                                            UI.setTooltip('Per-target Cast Limit: Unlimited (Unl). The AA fires whenever its conditions are met.')
+                                        else
+                                            UI.setTooltip(string.format('Per-target Cast Limit: Max %d use(s) per target. After that MCAC will not fire this AA on that target again.', newMc))
+                                        end
                                     end
                                     ImGui.SameLine()
                                     local aabossVal = ImGui.Checkbox('Boss##aabs', entry.boss_only or false)
@@ -11306,6 +11585,7 @@ function UI.drawDiscTab()
                                 UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this discipline).', dpVal))
                             end
                         end
+                        UI.drawSecondTrigger(entry)
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                         local curXt = tonumber(entry.min_xtar) or 1
                         if curXt < 1 then curXt = 1 end
@@ -16974,6 +17254,58 @@ end
 -- comparing .Name() directly, matching the scanKnownDiscs() fix. This is what
 -- was letting Paladin buffs "keep trying to buff even though I have it": a
 -- false negative from Buff(name) reads as "missing" and re-fires forever.
+-- Your own song effects as name -> seconds left (-1 = unknown). Some songs do
+-- not answer Me.Song("name") and only show up by slot, or only in the tooltips
+-- of the short-duration buff window. Read once per pass: every missing-buff
+-- check that finds nothing ends up here.
+function runtime.selfSongEffects()
+    local cache = runtime.selfSongCache
+    local now = os.clock()
+    if cache and runtime.tickSerial and cache.tick == runtime.tickSerial and (now - cache.at) < 0.25 then
+        return cache.effects
+    end
+    local effects = {}
+    for slot = 1, 40 do
+        pcall(function()
+            local song = mq.TLO.Me.Song(slot)
+            local name = song.Name()
+            if type(name) ~= 'string' or name == '' then return end
+            local seconds = -1
+            pcall(function() seconds = tonumber(song.Duration.TotalSeconds()) or -1 end)
+            effects[name:lower()] = seconds
+        end)
+    end
+    pcall(function()
+        local w = mq.TLO.Window('ShortDurationBuffWindow').FirstChild
+        for _ = 1, 120 do
+            if not w() then break end
+            if tostring(w.Name() or ''):match('^SDBW_Buff%d+_Button$') then
+                -- tooltip is "Effect Name (1m 30s)"
+                local tip = tostring(w.Tooltip() or '')
+                local label, duration = tip:match('^(.-)%s+%(([^()]*)%)%s*$')
+                local key = (label or tip):lower()
+                if key ~= '' and effects[key] == nil then
+                    local total, parsed = 0, false
+                    local units = { d = 86400, h = 3600, m = 60, s = 1 }
+                    for n, unit in tostring(duration or ''):gmatch('(%d+)%s*([dhms])') do
+                        total = total + tonumber(n) * units[unit]
+                        parsed = true
+                    end
+                    effects[key] = parsed and total or -1
+                end
+            end
+            w = w.Next
+        end
+    end)
+    runtime.selfSongCache = { tick = runtime.tickSerial, at = now, effects = effects }
+    return effects
+end
+
+function runtime.selfSongRemaining(name)
+    local seconds = runtime.selfSongEffects()[tostring(name or ''):lower()]
+    return seconds ~= nil, seconds or -1
+end
+
 function runtime.getBuffRemainingSeconds(spawnObj, name, isMe)
     name = tostring(name or '')
     if name == '' or not spawnObj() then return -1 end
@@ -16991,6 +17323,10 @@ function runtime.getBuffRemainingSeconds(spawnObj, name, isMe)
                 rem = tonumber(s.Duration.TotalSeconds()) or -1
             end
         end)
+    end
+    if rem < 0 and isMe and runtime.selfSongRemaining then
+        local listed, seconds = runtime.selfSongRemaining(name)
+        if listed then rem = seconds end
     end
     return rem
 end
@@ -17019,6 +17355,11 @@ local function hasNamedBuff(spawnObj, name, isMe, minSec)
         end)
     end
     if found then return true end
+
+    if isMe and runtime.selfSongRemaining then
+        local listed, seconds = runtime.selfSongRemaining(name)
+        if listed then return minSec <= 0 or seconds < 0 or seconds > minSec end
+    end
 
     -- Fallback: enumeration. Still works fine on OTHER spawns (group members,
     -- pets, mobs); only broken for self.
@@ -17404,7 +17745,9 @@ function runtime.isNpcSpellActive(id, spellName)
     return false
 end
 
-local function hasSpellReagents(spellName)
+local function hasSpellReagents(spellName, cls)
+    -- a song's listed "reagent" is its instrument, which is not consumed
+    if cls == 'Brd' then return true end
     if not spellName or spellName == '' then return true end
     local has = true
     pcall(function()
@@ -17638,6 +17981,11 @@ function runtime.isHealAction(name, targetToken, entry)
 end
 
 function runtime.isRedirectableHeal(name, entry, spell)
+    -- "Lowest-HP Ally" must select its pick, even when that is you: through a
+    -- hostile target the heal can land on the mob's target instead
+    if entry and type(entry.target) == 'string' and entry.target:find('Lowest-HP Ally', 1, true) then
+        return false
+    end
     if entry and (entry.kind == 'cure' or entry.when == 'has Poison'
         or entry.when == 'has Disease' or entry.when == 'has Poison/Disease'
         or entry.when == 'has Curse' or entry.when == 'has Corruption') then
@@ -18723,7 +19071,7 @@ function runtime.isGroupCureProbeReady(entry, name)
                 pctMana = mq.TLO.Me.PctMana() or 100
             end)
             -- An idle off-bar buff can be inspected before the existing downtime swap memorizes it.
-            if not memmed and g.when == 'missing buff' and ctrl.downtime_buffing ~= false
+            if not memmed and runtime.usesMissingBuff(g) and ctrl.downtime_buffing ~= false
                 and not isCombat() and not runtime.hasDowntimeAggroThreat() then
                 ready = true
             end
@@ -18731,7 +19079,7 @@ function runtime.isGroupCureProbeReady(entry, name)
                 and pctMana < (tonumber(ctrl.min_mana_pct) or 0) then
                 return false
             end
-            return ready == true and manaOk and hasSpellReagents(g.spell)
+            return ready == true and manaOk and hasSpellReagents(g.spell, g.cls)
                 and os.clock() - (tonumber(runtime.lastCast['g' .. slot]) or 0) >= 1.2
         end
     end
@@ -19033,7 +19381,7 @@ function runtime.resolveAllEnemiesTargetId(spellName, when, pct, cls, extra)
                                         end
                                         if not spellActive then
                                             local condMet = true
-                                            if when and when ~= '' and when ~= 'always' then
+                                            if when and when ~= '' and (when ~= 'always' or runtime.secondTrigger(extra)) then
                                                 condMet = runtime.conditionMet(when, pct, spellName, id, cls, 'E: All Enemies', extra)
                                             end
                                             if condMet then
@@ -19259,9 +19607,10 @@ function runtime.anyGroupMemberId(token, when, pct, spellName, cls, extra)
     local selfId = 0
     pcall(function() selfId = mq.TLO.Me.ID() or 0 end)
     local candidates, seen = {}, {}
-    local selfOnly = when == 'my HP <=' or when == 'my Mana <='
+    local selfOnly = runtime.selfOnlyTrigger(when, extra)
     local selfFirst = baseTok(token) == 'Me, then Group'
-    local cureKind = type(when) == 'string' and when:match('^has (.+)$')
+    local probeWhen = runtime.inspectionTrigger(when, extra)
+    local cureKind = type(probeWhen) == 'string' and probeWhen:match('^has (.+)$')
     local cure = AFFLICTION_MEMBERS[cureKind] ~= nil or cureKind == 'Poison/Disease'
 
     local function addCandidate(id)
@@ -19304,12 +19653,13 @@ function runtime.anyGroupMemberId(token, when, pct, spellName, cls, extra)
         if runtime.conditionMet(when, pct, spellName, id, cls, 'F: ' .. baseTok(token), extra) then
             return id
         end
-        if (cure or when == 'missing buff') and id ~= selfId
-            and runtime.groupCureNeedsProbe(id, when, spellName, extra)
+        if (cure or probeWhen == 'missing buff') and id ~= selfId
+            and runtime.groupCureNeedsProbe(id, probeWhen, spellName, extra)
+            and runtime.ownTriggersAllow(extra, spellName, cls)
             and not runtime.groupCureProbe
             and os.clock() >= ((runtime.groupCureRetryAt and runtime.groupCureRetryAt[id]) or 0)
             and runtime.isGroupCureProbeReady(extra, spellName) then
-            runtime.groupCureProbe = { id = id, spell = spellName, when = when, entry = extra }
+            runtime.groupCureProbe = { id = id, spell = spellName, when = probeWhen, entry = extra }
         end
     end
     return nil
@@ -19455,7 +19805,84 @@ function runtime.reconcileSungBuffs()
     end
 end
 
+function runtime.defaultTriggerPct(when)
+    if when == 'my HP >=' or when == 'my Mana >=' then return 20 end
+    if when and when:find('<=', 1, true) then return 50 end
+    return 100
+end
+
+-- The row's second trigger, or nil when it has none in use.
+function runtime.secondTrigger(entry)
+    if type(entry) ~= 'table' then return nil end
+    if entry.trigger_join ~= 'And' and entry.trigger_join ~= 'Or' then return nil end
+    local when2 = entry.when2
+    if not when2 or when2 == '' or when2 == '(choose)' then return nil end
+    return when2
+end
+
+function runtime.usesMissingBuff(entry)
+    return entry ~= nil and (entry.when == 'missing buff' or runtime.secondTrigger(entry) == 'missing buff')
+end
+
+-- True when every trigger in use looks only at your own HP or mana.
+function runtime.selfOnlyTrigger(when, entry)
+    local function own(w)
+        return w == 'my HP <=' or w == 'my HP >=' or w == 'my Mana <=' or w == 'my Mana >='
+    end
+    local when2 = runtime.secondTrigger(entry)
+    return own(when) and (when2 == nil or own(when2))
+end
+
+-- The trigger that may need a group member inspected (buffs, afflictions).
+function runtime.inspectionTrigger(when, entry)
+    local function inspects(w)
+        return w == 'missing buff' or (type(w) == 'string' and w:find('^has ') ~= nil)
+    end
+    if inspects(when) then return when end
+    local when2 = runtime.secondTrigger(entry)
+    if inspects(when2) then return when2 end
+    return when
+end
+
+-- False while an And row is held back by a trigger on your own HP or mana:
+-- there is no point inspecting group members for it then.
+function runtime.ownTriggersAllow(entry, spellName, cls)
+    local when2 = runtime.secondTrigger(entry)
+    if not when2 or entry.trigger_join ~= 'And' then return true end
+    local view = setmetatable({ trigger_join = false }, { __index = entry })
+    local sides = { { entry.when, entry.pct }, { when2, entry.pct2 or runtime.defaultTriggerPct(when2) } }
+    for _, side in ipairs(sides) do
+        if runtime.selfOnlyTrigger(side[1])
+            and not runtime.conditionMet(side[1], side[2], spellName, mq.TLO.Me.ID(), cls, 'F: Myself', view) then
+            return false
+        end
+    end
+    return true
+end
+
+-- Both triggers of a row. Each side is judged with a view of the entry that has
+-- no second trigger, so conditionMet evaluates it on its own.
+function runtime.joinedConditionMet(when, pct, spellName, targetId, cls, token, entry)
+    if (tonumber(pct) or 0) <= 0 then return false end -- row disabled
+    local view = setmetatable({ trigger_join = false }, { __index = entry })
+    local first = runtime.conditionMet(when, pct, spellName, targetId, cls, token, view)
+    local when2 = runtime.secondTrigger(entry)
+    if not when2 then return first end
+    if entry.trigger_join == 'And' then
+        if not first then return false end
+    elseif first then
+        return true
+    end
+    view.min_hp = tonumber(entry.min_hp2) or 20
+    return runtime.conditionMet(when2, tonumber(entry.pct2) or runtime.defaultTriggerPct(when2),
+        spellName, targetId, cls, token, view)
+end
+
 function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
+    local join = type(extra) == 'table' and extra.trigger_join
+    if join == 'And' or join == 'Or' then
+        return runtime.joinedConditionMet(when, pct, spellName, targetId, cls, token, extra)
+    end
     pct = tonumber(pct) or 0
     if pct <= 0 then return false end
     if when == 'always' then return true end
@@ -19469,6 +19896,14 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
     end
 
     if when == 'my Mana <=' then return (mq.TLO.Me.PctMana() or 100) <= pct end
+    if when == 'my Mana >=' then
+        local mana = tonumber(mq.TLO.Me.PctMana())
+        return mana ~= nil and mana >= pct
+    end
+    if when == 'my HP >=' then
+        local hp = tonumber(mq.TLO.Me.PctHPs())
+        return hp ~= nil and hp >= pct
+    end
     if when == 'my HP <=' then
         local myMet = pctHP(mq.TLO.Me.ID()) <= pct
         if not runtime.isDetrimentalAction(spellName, token, extra) and token and baseTok(token) ~= 'Myself' and targetId and targetId > 0 and targetId ~= mq.TLO.Me.ID() and not isHostileTarget(targetId) then
@@ -19512,6 +19947,8 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
         local key = sungKey(effectName, targetId)
         if runtime.sungBuffs[key] and not bardSongDropped(key, targetId, effectName) then return false end -- already sung this life
         local minSec = (not isCombat() and ctrl and tonumber(ctrl.buff_refresh_sec) or 0) or 0
+        -- songs are shorter than the rebuff threshold: a visible one counts as up
+        if cls == 'Brd' then minSec = 0 end
         return not buffActive(targetId, effectName, minSec)
     end
     -- Pet-summon gems: this server keeps a separate simultaneous pet per pet
@@ -19629,6 +20066,7 @@ mq.event('MCACNoTakeHold3', '#*#Your spell would not have taken hold#*#', functi
 -- #1# here is a phrase ("changes in its attack speed", "snare spells"), not a spell name
 mq.event('MCACImmuneSpell1', 'Your target is immune to #*#', function() onFailureEvent('target immune') end)
 mq.event('MCACImmuneSpell2', '#*#Your target cannot be mezzed#*#', function() onFailureEvent('target immune') end)
+mq.event('MCACImmuneSpell3', 'Your target cannot be mesmerized#*#', function() onFailureEvent('target immune') end)
 mq.event('MCACDeadTargetSpell', '#*#dead target#*#', function() onFailureEvent('dead target') end)
 mq.event('MCACCantCast', '#*#cast spells while#*#', function() onFailureEvent('cannot cast') end)
 mq.event('MCACResisted1', '#1# resisted your #2#!', function(_, tgt, sp) onFailureEvent('resisted', sp) end)
@@ -19704,7 +20142,7 @@ function runtime.castGem(i, g, id)
         local currentCasts = (runtime.npcCastCounts and runtime.npcCastCounts[id] and runtime.npcCastCounts[id][g.spell]) or 0
         if currentCasts >= maxC then return false end
     end
-    if not hasSpellReagents(g.spell) then
+    if not hasSpellReagents(g.spell, g.cls) then
         if ctrl.debug_mode and (os.clock() - (runtime.lastReagentDiagAt or 0)) > 10.0 then
             runtime.lastReagentDiagAt = os.clock()
             print(string.format('\ar[MCAC]\ax Cannot cast Gem %d "%s" -- missing required reagent components!', i, g.spell))
@@ -19885,6 +20323,11 @@ function runtime.fireAA(name, a, id)
     if not name or name == '' then return false end
     local isFD = isFeignDeathAbility(name)
     if castTracker.isLockedOut(name, id, a and a.kind) then return false end
+    local maxC = tonumber(a and a.max_casts) or 0
+    if maxC > 0 and id and id > 0
+        and ((runtime.npcCastCounts and runtime.npcCastCounts[id] and runtime.npcCastCounts[id][name]) or 0) >= maxC then
+        return false
+    end
     local key = 'a' .. name
     local now = os.clock()
     if runtime.lastCast[key] and now < (tonumber(runtime.lastCast[key]) or 0) then return false end
@@ -20354,7 +20797,7 @@ runtime.fireSkill = function(name, a, id)
     local isFD = isFeignDeathAbility(name)
     if not runtime.isSkillReady(name) then return false end
 
-    id = id or (a and runtime.resolveTargetId(a.target, a.cls, a.when, name, tonumber(a.pct) or 100)) or mq.TLO.Target.ID() or mq.TLO.Me.ID()
+    id = id or (a and runtime.resolveTargetId(a.target, a.cls, a.when, name, tonumber(a.pct) or 100, a)) or mq.TLO.Target.ID() or mq.TLO.Me.ID()
     local selfCast = (id == mq.TLO.Me.ID())
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
@@ -20630,7 +21073,7 @@ function runtime.processHealPriority()
                                             pcall(function() dur = tonumber(sp.Duration()) or 0 end)
                                             hotUp = (tonumber(dur) or 0) > 0 and buffActive(id, g.spell) and not bardKeepSinging(g)
                                         end
-                                        if ready and not throttled and not hotUp and curMana >= spMana and hasSpellReagents(g.spell) then
+                                        if ready and not throttled and not hotUp and curMana >= spMana and hasSpellReagents(g.spell, g.cls) then
                                             -- A corpse's zero HP must not outrank a living emergency.
                                             local targetHp = isGroupRez and 100 or (pctHP(id) or 100)
                                             eligibleHeals[#eligibleHeals + 1] = {
@@ -21506,6 +21949,30 @@ function runtime.huntXtarMaxDist()
     return math.max(base, maxScan)
 end
 
+-- A mob on the move can stay farther away than the closest point ever reached,
+-- so headway is also judged against a recent sample. We must have moved too: a
+-- mob pacing back and forth while we are stuck is not progress.
+function runtime.pursuitHeadway(id, d)
+    local now = os.clock()
+    local x, y
+    pcall(function() x, y = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()) end)
+    local last = pursuit.sample
+    local function take() pursuit.sample = { id = id, d = d, at = now, x = x, y = y } end
+    if not last or last.id ~= id then
+        take()
+        return false
+    end
+    if d < last.d - 1.5 then
+        local moved = not (x and y and last.x and last.y) or ((x - last.x) ^ 2 + (y - last.y) ^ 2) >= 2.25
+        if moved then
+            take()
+            return true
+        end
+    end
+    if (now - last.at) >= 3 then take() end
+    return false
+end
+
 function runtime.moveToward(id, dist, followOnly)
     local NAV_CONST = pursuit.NAV_CONST
     if not id or id <= 0 then return false end
@@ -21597,6 +22064,11 @@ function runtime.moveToward(id, dist, followOnly)
         end
     elseif d < pursuit.bestDist - 2 or isClimbingLadder() then
         pursuit.bestDist = math.min(pursuit.bestDist, d); pursuit.improvedAt = os.clock()
+        pursuit.navStalls = 0
+        pursuit.stallRecoveryCount = 0
+    end
+    if runtime.pursuitHeadway(id, d) then
+        pursuit.improvedAt = os.clock()
         pursuit.navStalls = 0
         pursuit.stallRecoveryCount = 0
     end
@@ -24459,7 +24931,10 @@ function runtime.tickPendingBardSong()
     local nowB = os.clock()
     local done = false
     if pend.beneficial then
-        if buffActive(pend.id, pend.spell) or not isCasting() or nowB >= pend.deadline then done = true end
+        -- the cast bar takes a moment to appear after /cast: an immediate
+        -- "not casting" would stop the song before it started
+        if buffActive(pend.id, pend.spell) or (nowB - (pend.since or 0) >= 0.5 and not isCasting())
+            or nowB >= pend.deadline then done = true end
     else
         if nowB >= pend.deadline then done = true end
     end
@@ -24579,14 +25054,14 @@ function runtime.processDowntimeBuffing()
         if not candidate and loadout.gems then
             for i = 1, #loadout.gems do
                 local g = loadout.gems[i]
-                if g and g.spell and g.spell ~= '' and (g.when == 'missing buff' or g.when == 'always') then
+                if g and g.spell and g.spell ~= '' and (g.when == 'always' or runtime.usesMissingBuff(g)) then
                     local pctVal = tonumber(g.pct) or 100
                     if pctVal > 0 and (not g.burn_only or ctrl.burn) then
                         local targetGemSlot = tonumber(g.gem) or math.min(i, 12)
                         local targetId = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, pctVal, g)
                         if targetId and targetId > 0 and runtime.conditionMet(g.when, pctVal, g.spell, targetId, g.cls, g.target, g) then
                             local lockedOut = castTracker and castTracker.isLockedOut(g.spell, targetId, g.kind)
-                            local hasReagents = hasSpellReagents(g.spell)
+                            local hasReagents = hasSpellReagents(g.spell, g.cls)
                             local lastSwapped = runtime.lastDowntimeSwapAt[g.spell] or 0
                             if not lockedOut and hasReagents and (now - lastSwapped) >= 15.0 then
                                 candidate = g
@@ -24689,11 +25164,11 @@ function runtime.processDowntimeBuffing()
                 for _, g in ipairs(loadout.gems) do
                     if g and (tonumber(g.gem) or 1) == slot and g.spell and g.spell ~= '' and not isGemMatching(primarySpell, g.spell) then
                         local pctVal = tonumber(g.pct) or 100
-                        if pctVal > 0 and (not g.burn_only or ctrl.burn) and (g.when == 'missing buff' or g.when == 'always') then
+                        if pctVal > 0 and (not g.burn_only or ctrl.burn) and (g.when == 'always' or runtime.usesMissingBuff(g)) then
                             local targetId = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, pctVal, g)
                             if targetId and targetId > 0 and runtime.conditionMet(g.when, pctVal, g.spell, targetId, g.cls, g.target, g) then
                                 local lockedOut = castTracker and castTracker.isLockedOut(g.spell, targetId, g.kind)
-                                local hasReagents = hasSpellReagents(g.spell)
+                                local hasReagents = hasSpellReagents(g.spell, g.cls)
                                 if not lockedOut and hasReagents then
                                     lowerNeeded = true
                                     break
@@ -26150,7 +26625,7 @@ local function combatTick()
                     if condOk then
                         local targetValid = (id == mq.TLO.Me.ID()) or (not isDet and runtime.isTargetInRange(effName, id, c)) or (isDet and isHostileTarget(id) and isTargetInRange(effName, id, c))
                         if targetValid and runtime.useClickie(c, id) then
-                            if c.when == 'missing buff' then
+                            if runtime.usesMissingBuff(c) then
                                 local bene, effectName = false, nil
                                 pcall(function()
                                     local sp = runtime.actionSpell(effName, c)
@@ -26231,7 +26706,7 @@ local function combatTick()
                                         if targetValid and castGem(actualGem, g, id) then
                                             gemCasted = true
                                             spellCastedThisTick = true
-                                            if g.when == 'missing buff' then
+                                            if runtime.usesMissingBuff(g) then
                                                 local bene = false
                                                 pcall(function() bene = mq.TLO.Spell(g.spell).Beneficial() end)
                                                 if bene then markSung(sungKey(g.spell, id), g.cls) end
@@ -27276,9 +27751,33 @@ function runtime.loopStep(label, fn, ...)
     return ok
 end
 
+-- True at character select, while loading, or without a character in the world.
+-- Leaving to character select also stops autocombat.
+function runtime.outOfGame()
+    local state, id
+    pcall(function() state = mq.TLO.MacroQuest.GameState() end)
+    pcall(function() id = tonumber(mq.TLO.Me.ID()) end)
+    state = state and tostring(state):upper() or nil
+    if (state == nil or state == 'INGAME') and (id or 0) > 0 then return false end
+    if state == 'CHARSELECT' or state == 'PRECHARSELECT' then
+        if ctrl and ctrl.running then
+            ctrl.running = false
+            print('\ay[MCAC]\ax left the game -- autocombat stopped.')
+        end
+        runtime.wasRunning = false
+    end
+    return true
+end
+
 local function runMainLoop()
     ensureLuaTurbo()
     while open do
+        -- sit out character select and loading: nothing is sent to the game
+        while open and runtime.outOfGame() do
+            mq.doevents()
+            mq.delay(500)
+        end
+        if not open then break end
         tlog.tick()
         -- per-pass cache key for memoized resolvers (maTargetId, maPcId,
         -- boxPeersInZone, the XTarget snapshot); UI frames between passes
@@ -27483,6 +27982,7 @@ function runtime.onMainLoopError(err)
     if runtime.fullStop then pcall(runtime.fullStop) end
     return runtime.lastCrash
 end
+pcall(runtime.loadOptionalPlugins)
 if not xpcall(runMainLoop, runtime.onMainLoopError) then error(runtime.lastCrash, 0) end
 runtime.finishGroupCureProbe()
 if runtime.fullStop then pcall(runtime.fullStop) end -- attack / nav / stick were left running on window close

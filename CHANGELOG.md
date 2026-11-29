@@ -2,6 +2,20 @@
 
 ## 2026-11-28
 
+- **4.0.4 -- New: second triggers and "my HP >=" / "my Mana >=" (`lua/mcac/init.lua`).** Every row on the Spell Gems, Abilities, AAs, Disciplines and Clickies tabs has an Only / And / Or box. And / Or adds a second trigger with its own percentage, which does nothing while it shows "(choose)". And *my Mana >=* gives a line its own minimum mana; the global Min Mana % still applies to non-heals outside Burn. Group selectors evaluate both triggers per member, downtime buffing and All Enemies honor them, and an And row held back by your own HP or mana does not inspect group members. Box Network buff requests still follow the first trigger only. Ported from upstream Triune AutoCombat 3.6 (bjstrange).
+
+- **4.0.4 -- New: per-target cast limit for AAs (`lua/mcac/init.lua`).** AA rows have the Unl / 1-10 limit spell lines already had. Counts reset when you zone. Ported from upstream Triune AutoCombat 3.6.
+
+- **4.0.4 -- New: optional MQ2Memorize and MQ2Pets support (`lua/mcac/init.lua`).** MCAC tries to load either plugin at startup if it is not running (`/plugin <name> load noauto`, so `MacroQuest.ini` is not changed) and reports in chat which are available. Without them nothing changes. With MQ2Memorize, spells are memorized with `/mem "Spell Name" gemN`; if nothing starts within 3 s or the gem is not filled within 20 s the spellbook window is used, and after two failures in a row the plugin is left alone until MCAC restarts. With MQ2Pets, classes assigned with `/pets assign "pet name" "class"` decide which class a pet belongs to; a pet name typed in MCAC wins, and two pets assigned to one class are not picked between. MCAC never writes assignments to the plugin.
+
+- **4.0.4 -- Fix: Bard songs (`lua/mcac/init.lua`).** A beneficial song could be stopped before its cast bar appeared (now 0.5 s is allowed). Songs no longer go through the reagent check. Songs that do not answer by name are also read from the song slots and the short-duration buff window, and a visible song counts as up regardless of the rebuff threshold.
+
+- **4.0.4 -- Fix: "Lowest-HP Ally" heals select their pick (`lua/mcac/init.lua`).** When the pick was you and an enemy was targeted, the heal was cast through the enemy and could land on the mob's target.
+
+- **4.0.4 -- Fix: moving mobs wrongly marked unreachable (`lua/mcac/init.lua`).** Closing on a mob that had once been nearer did not count as progress. Recent headway now counts, provided your character moved (`runtime.pursuitHeadway`).
+
+- **4.0.4 -- Fix: "Your target cannot be mesmerized" is recognized as immunity, and MCAC stays idle at character select and while loading (`lua/mcac/init.lua`).** Returning to character select stops autocombat.
+
 - **4.0.3 -- Fix: MCAC no longer stands you up when nothing is going to be used (`lua/mcac/init.lua`).** Spells, AAs, clickies, discs and skills sent `/stand` before their readiness checks, so an entry that was on cooldown or otherwise refused still broke sitting every loop. `/stand` is now sent only after every check has passed and the target is selected (`runtime.standToAct`).
 
 - **4.0.3 -- Fix: instant AAs and clickies return to your previous target (`lua/mcac/init.lua`).** With All Enemies, an instant slow or debuff on an add left the add targeted. The previous target is now restored right away (`runtime.restoreAfterInstantCast`); a cast with a cast bar still holds its target until the bar ends. AAs now also record per-mob cast counts and applied debuffs, and All Enemies takes an AA's or clickie's duration from its underlying spell.

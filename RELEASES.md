@@ -4,6 +4,19 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.4
+
+New triggers, AA cast limits, optional plugin support and fixes, several of them ported from Triune AutoCombat 3.6.
+
+- **Second triggers:** every action row has an **Only / And / Or** box that adds a second condition. New conditions **my HP >=** and **my Mana >=**: choose And, then my Mana >=, to give a line its own minimum mana. It can only raise the bar, because the global Min Mana % still applies to non-heals outside Burn. For heals, put the HP condition first. Box Network buff requests follow the first condition only.
+- **AA cast limits:** limit an AA to 1-10 uses per target.
+- **MQ2Memorize (optional):** used to memorize spells when available, with the spellbook window as the fallback.
+- **MQ2Pets (optional):** classes you set with `/pets assign "pet name" "class"` are used. A pet name typed in MCAC wins.
+- Both plugins are loaded at startup if you have them, without changing your `MacroQuest.ini`. Without them MCAC behaves as before.
+- **Bard:** songs are no longer cut off right after casting, skip the reagent check, and are detected in more places.
+- **Heals:** a "Lowest-HP Ally" heal on yourself no longer goes through the enemy you have targeted.
+- **Also:** fewer moving mobs wrongly marked unreachable, the "cannot be mesmerized" immunity message is recognized, and MCAC stays idle at character select and while loading.
+
 ## 4.0.3
 
 Bug-fix release from the first round of guild feedback.
