@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.4'
+local VERSION           = '4.0.5'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -968,7 +968,7 @@ local COMBO_OPTIONS = {
     FRIENDLY = { 'Myself', 'Main Assist', 'Tank', 'Lowest-HP Ally', 'Me, then Group', 'Group, then Me', 'Whole Group', 'Pet' },
     ENEMY    = { 'Current Target', 'Assist Target', 'Nearest Add', 'Unmezzed Add', 'All Enemies' },
     TARGETS  = {},
-    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'my HP <=', 'my HP >=', 'my Mana <=', 'my Mana >=', 'missing buff', 'missing pet',
+    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'ToT HP <=', 'my HP <=', 'my HP >=', 'my Mana <=', 'my Mana >=', 'missing buff', 'missing pet',
         'has Poison', 'has Disease', 'has Poison/Disease', 'has Curse', 'has Corruption', 'Aggro on Me', 'my Aggro >=',
         'ally is Dead', 'add is loose', 'twist while fighting', 'in combat',
         'always' }
@@ -9985,6 +9985,7 @@ UI.HELP_CONDITIONS = {
         { when = 'twist while fighting', desc = 'Continuously sings the song while in combat without waiting for buff duration to expire (Bard songs). Same as "in combat" with the Twist box checked.' },
         { when = 'target HP <=',         desc = 'Casts when the target\'s HP percentage drops to or below the configured slider threshold.' },
         { when = 'target HP between',    desc = 'Casts only when target HP is between the configured minimum HP and percentage threshold (e.g. DoTs between 20% and 90%).' },
+        { when = 'ToT HP <=',            desc = 'Target of Target: casts when whoever the enemy is attacking is at or below the threshold. The enemy is the spell\'s enemy target, else your hostile target, else the Main Assist\'s target. The spell still goes to the target chosen on the line.' },
         { when = 'my HP <=',             desc = 'Casts when your own character\'s HP percentage drops to or below threshold (heals, defensives, Feign Death, Mend).' },
         { when = 'my Mana <=',           desc = 'Casts when your character\'s Mana percentage drops to or below threshold (Cannibalize, mana taps, rods).' },
         { when = 'my HP >=',             desc = 'Casts while your own character\'s HP is at or above the threshold.' },
@@ -17911,7 +17912,8 @@ function runtime.computeIsHealAction(name, targetToken, entry)
         end
     end
     -- Condition check: HP threshold conditions on friendly actions
-    if entry and entry.when and (entry.when == 'my HP <=' or entry.when == 'HP <=' or entry.when == 'target HP <=') then
+    if entry and entry.when and (entry.when == 'my HP <=' or entry.when == 'HP <=' or entry.when == 'target HP <='
+        or entry.when == 'ToT HP <=') then
         if not runtime.isDetrimentalAction(name, targetToken, entry) then
             local lowerName = tostring(name):lower()
             if not isFeignDeathAbility(name) then
@@ -19264,7 +19266,7 @@ function runtime.resolvePetTargetId(when, spellName, cls, pct)
     if #allPets == 1 then return allPets[1] end
 
     -- HP-based condition (healing): find lowest HP% pet among all player pets
-    if when == 'HP <=' or when == 'target HP <=' or when == 'my HP <=' then
+    if when == 'HP <=' or when == 'target HP <=' or when == 'my HP <=' or when == 'ToT HP <=' then
         local lowestPetId = nil
         local lowestHp = 9999
         for _, pid in ipairs(allPets) do
@@ -19878,6 +19880,33 @@ function runtime.joinedConditionMet(when, pct, spellName, targetId, cls, token, 
         spellName, targetId, cls, token, view)
 end
 
+-- HP% of whoever the enemy is attacking, or nil when that cannot be told. The
+-- enemy is the row's own target when hostile, else yours, else the Main Assist's.
+function runtime.totHealthPct(targetId)
+    local current = mq.TLO.Target.ID() or 0
+    local mob = targetId
+    if not mob or not isHostileTarget(mob) then mob = current end
+    if not isHostileTarget(mob) then mob = runtime.maTargetId() end
+    if not mob then return nil end
+
+    local totId = 0
+    local function take(read)
+        if totId > 0 then return end
+        pcall(function() totId = tonumber(read()) or 0 end)
+    end
+    if mob == current then
+        take(function() return mq.TLO.Target.TargetOfTarget.ID() end)
+        take(function() return mq.TLO.Target.AggroHolder.ID() end)
+        take(function() return mq.TLO.Me.TargetOfTarget.ID() end)
+        take(function() return (mq.TLO.Target.PctAggro() or 0) >= 100 and mq.TLO.Me.ID() or 0 end)
+    else
+        take(function() return mq.TLO.Spawn(mob).TargetOfTarget.ID() end)
+        take(function() return mq.TLO.Spawn(mob).AggroHolder.ID() end)
+    end
+    if totId <= 0 then return nil end
+    return pctHP(totId)
+end
+
 function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
     local join = type(extra) == 'table' and extra.trigger_join
     if join == 'And' or join == 'Or' then
@@ -19916,6 +19945,10 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
             return pctHP(runtime.lowestHpAlly()) <= pct
         end
         return pctHP(targetId) <= pct
+    end
+    if when == 'ToT HP <=' then
+        local hp = runtime.totHealthPct(targetId)
+        return hp ~= nil and hp <= pct
     end
     if when == 'target HP between' then
         local thp = pctHP(targetId)

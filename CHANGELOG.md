@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-09
+
+- **4.0.5 -- New: "ToT HP <=" trigger (`lua/mcac/init.lua`).** Fires when whoever the enemy is attacking is at or below the percentage. The enemy is the row's own target when it is hostile, otherwise your hostile target, otherwise the Main Assist's target. The row never fires when the enemy's target cannot be told. Available on every action tab and as a second trigger. It does not change who the action is used on.
+
 ## 2026-11-28
 
 - **4.0.4 -- New: second triggers and "my HP >=" / "my Mana >=" (`lua/mcac/init.lua`).** Every row on the Spell Gems, Abilities, AAs, Disciplines and Clickies tabs has an Only / And / Or box. And / Or adds a second trigger with its own percentage, which does nothing while it shows "(choose)". And *my Mana >=* gives a line its own minimum mana; the global Min Mana % still applies to non-heals outside Burn. Group selectors evaluate both triggers per member, downtime buffing and All Enemies honor them, and an And row held back by your own HP or mana does not inspect group members. Box Network buff requests still follow the first trigger only. Ported from upstream Triune AutoCombat 3.6 (bjstrange).

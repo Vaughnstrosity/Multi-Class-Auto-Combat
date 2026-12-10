@@ -160,6 +160,6 @@ A plugin is one Lua file in `lua/mcac/` that returns a table with an `id`, a `na
 
 ## Version
 
-Current version: **4.0.4**
+Current version: **4.0.5**
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.

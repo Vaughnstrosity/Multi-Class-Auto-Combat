@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.5
+
+- **New trigger, ToT HP <=:** fires when whoever the enemy is attacking is at or below your percentage. Available on spells, AAs, disciplines, abilities and clickies, and as an And / Or second trigger. The spell still goes to the target chosen on the line, so `F: Tank` heals the tank even if someone else has aggro.
+
 ## 4.0.4
 
 New triggers, AA cast limits, optional plugin support and fixes, several of them ported from Triune AutoCombat 3.6.
