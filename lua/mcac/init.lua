@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.6'
+local VERSION           = '4.0.7'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -465,6 +465,7 @@ local function defaultCtrl()
         fd_restand_sec           = 1.0,  -- tenths of a second
         fd_restand_wait_aggro    = false,
         fd_restand_max_sec       = 30,
+        respect_target_changes   = false,
         passthrough_targeting    = false,
         retarget_after_cast_start = false,
         pet_names              = {},   -- cls -> pet name learned from that class's last summon (pet names are unique per player on this server)
@@ -4354,6 +4355,7 @@ local function clearTarget()
     if reqTargetId and reqTargetId > 0 then
         return false
     end
+    if runtime.noteOwnTarget then runtime.noteOwnTarget(0) end
     mq.cmd('/target clear')
     return true
 end
@@ -15711,6 +15713,14 @@ function UI.drawSettingsTab()
             ImGui.SetTooltip('Instantly clear all active spell lockouts, non-stacking buff backoffs, and mob immunities.')
         end
 
+        local respect = ImGui.Checkbox('Respect my target changes##respectTarget', ctrl.respect_target_changes == true)
+        if respect ~= (ctrl.respect_target_changes == true) then
+            ctrl.respect_target_changes = respect
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('Manual and Puller modes. When you target an enemy yourself, MCAC stays on it until it dies\nor you change target again, and does not switch back to the old one. Assist modes are unaffected.')
+        end
         local cwmVal = ImGui.Checkbox('Cast While Moving##castWhileMoving', ctrl.cast_while_moving == true)
         if cwmVal ~= (ctrl.cast_while_moving == true) then
             ctrl.cast_while_moving = cwmVal
@@ -17278,6 +17288,8 @@ function runtime.setTarget(id, allowCorpse)
     end
     if mq.TLO.Target.ID() == id then return true end
     local wasCombat = mq.TLO.Me.Combat()
+    if runtime.observeTarget then runtime.observeTarget() end -- a pick not yet seen
+    if runtime.noteOwnTarget then runtime.noteOwnTarget(id) end
     mq.cmdf('/target id %d', id)
     local t = 0
     while mq.TLO.Target.ID() ~= id and t < 300 do
@@ -18768,6 +18780,7 @@ function runtime.maTargetId()
             runtime.lastAssistCmdAt = now
             local nm = mq.TLO.Spawn(maId).CleanName()
             if nm and nm ~= '' then
+                runtime.ownAssistAt = os.clock()
                 mq.cmdf('/assist %s', nm)
                 -- No mq.delay here: the target this /assist produces is read on
                 -- the next pass; below we read whatever the previous one gave us.
@@ -20281,8 +20294,10 @@ function runtime.restoreAfterInstantCast(orig, id, wasCasting)
         return
     end
     if orig > 0 and mq.TLO.Target.ID() ~= orig then
+        if runtime.noteOwnTarget then runtime.noteOwnTarget(orig) end
         mq.cmdf('/target id %d', orig)
     elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
+        if runtime.noteOwnTarget then runtime.noteOwnTarget(0) end
         mq.cmd('/target clear')
     end
     castTracker.targetRequired = false
@@ -20426,8 +20441,10 @@ function runtime.castGem(i, g, id)
             castTracker.releaseTargetId = (not isDet) and orig or nil
             castTracker.releaseAttack = wasAttacking == true and not isFD
         elseif orig > 0 then
+            if runtime.noteOwnTarget then runtime.noteOwnTarget(orig) end
             mq.cmdf('/timed 1 /target id %d', orig)
         else
+            if runtime.noteOwnTarget then runtime.noteOwnTarget(0) end
             mq.cmd('/timed 1 /target clear')
         end
     end
@@ -20939,6 +20956,7 @@ runtime.fireDisc = function(name, a, id)
     if not selfCast and orig ~= id then
         mq.delay(60)
         if orig > 0 and mq.TLO.Target.ID() ~= orig then
+            if runtime.noteOwnTarget then runtime.noteOwnTarget(orig) end
             mq.cmdf('/target id %d', orig)
         elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
             mq.cmd('/target clear')
@@ -21009,6 +21027,7 @@ runtime.fireSkill = function(name, a, id)
     if not selfCast and orig ~= id then
         mq.delay(60)
         if orig > 0 and mq.TLO.Target.ID() ~= orig then
+            if runtime.noteOwnTarget then runtime.noteOwnTarget(orig) end
             mq.cmdf('/target id %d', orig)
         elseif orig == 0 and (mq.TLO.Target.ID() or 0) == id then
             clearTarget()
@@ -24506,6 +24525,79 @@ end
 
 -- Puller: IDLE (find a mob) -> TO_MOB (close in, tag it) -> TO_CAMP (drag it home)
 -- -> FIGHTING (normal combat loop takes over via the target already being set).
+-- "Respect my target changes" (Manual and Puller). The game does not say who
+-- changed the target, so MCAC notes its own requests; any other change is yours.
+function runtime.respectsTargets()
+    return ctrl.running and ctrl.respect_target_changes == true
+        and (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')
+end
+
+function runtime.noteOwnTarget(id)
+    runtime.ownTargets = runtime.ownTargets or {}
+    runtime.ownTargets[id or 0] = os.clock()
+end
+
+-- The enemy you picked, while it still counts.
+function runtime.heldTarget()
+    local id = runtime.playerTarget
+    if not id then return nil end
+    if not runtime.respectsTargets() or not isHostileTarget(id) then
+        runtime.playerTarget = nil
+        return nil
+    end
+    return id
+end
+
+function runtime.observeTarget()
+    local cur = mq.TLO.Target.ID() or 0
+    local seen = runtime.seenTargetId
+    runtime.seenTargetId = cur
+    if not runtime.respectsTargets() then
+        runtime.playerTarget = nil
+        return
+    end
+    if seen == nil or cur == seen then return end
+
+    local own = runtime.ownTargets and runtime.ownTargets[cur]
+    if own then
+        runtime.ownTargets[cur] = nil
+        if os.clock() - own < 2.0 then return end
+    end
+    if cur > 0 and runtime.ownAssistAt and os.clock() - runtime.ownAssistAt < 1.5 then return end
+
+    if cur == 0 then -- you cleared it, or it died
+        runtime.playerTarget = nil
+        return
+    end
+
+    -- yours: a cast in progress still lands where it began, so drop the hold on
+    -- its target and whatever was to be restored afterwards
+    runtime.restoreTargetId = nil
+    castTracker.releaseTargetId = nil
+    castTracker.releaseAttack = false
+    castTracker.targetRequired = false
+    castTracker.targetReleased = true
+
+    if not isHostileTarget(cur) then
+        runtime.playerTarget = nil
+        return
+    end
+    runtime.playerTarget = cur
+    if pursuit.unreachableIds then pursuit.unreachableIds[cur] = nil end
+    pursuit.id = 0
+    pursuit.lastNavTargetId = 0
+    if ctrl.mode == 'Puller' then
+        runtime.pullTargetId = cur
+        if ctrl.submode ~= 'Camp' then
+            runtime.pullState = 'FIGHTING'
+        elseif runtime.pullState == 'IDLE' then
+            runtime.pullState = (isXTargetId(cur) or distToId(cur) <= runtime.tune('pull_direct_fight_dist'))
+                and 'FIGHTING' or 'TO_MOB'
+        end
+    end
+    print(string.format('\ag[MCAC]\ax Staying on your target: %s (#%d).', tostring(mq.TLO.Target.CleanName()), cur))
+end
+
 function runtime.pullerTick()
     if runtime.combatHold() then
         stopMoving()
@@ -24601,7 +24693,7 @@ function runtime.pullerTick()
             runtime.pullState = 'IDLE'; runtime.pullTargetId = 0
             return
         end
-        if aggroId and aggroId ~= runtime.pullTargetId and (distToId(runtime.pullTargetId) > runtime.tune('pull_aggro_switch_dist') and not mq.TLO.Me.Combat()) then
+        if aggroId and aggroId ~= runtime.pullTargetId and not (runtime.heldTarget and runtime.heldTarget()) and (distToId(runtime.pullTargetId) > runtime.tune('pull_aggro_switch_dist') and not mq.TLO.Me.Combat()) then
             stopMoving()
             if runtime.setTarget(aggroId) then
                 print(string.format(
@@ -24610,7 +24702,7 @@ function runtime.pullerTick()
                 runtime.pullTargetId = aggroId
                 runtime.pullState = 'TO_CAMP'
             end
-        elseif not mq.TLO.Me.Combat() and (ctrl.check_closer_mobs == nil or ctrl.check_closer_mobs) then
+        elseif not mq.TLO.Me.Combat() and not (runtime.heldTarget and runtime.heldTarget()) and (ctrl.check_closer_mobs == nil or ctrl.check_closer_mobs) then
             local closerId, candDist, curDist = runtime.checkCloserTarget(runtime.pullTargetId, ctrl.camp_radius, maxCampZ,
                 ctrl.pull_min_level, ctrl.pull_max_level)
             if closerId and runtime.setTarget(closerId) then
@@ -24883,7 +24975,7 @@ function runtime.checkAggroSwitch()
             end
         end
     end
-    if bestId == 0 then return false end
+    if bestId == 0 or (runtime.heldTarget and runtime.heldTarget()) then return false end
     -- Only switch when a new mob is hitting us while current target is not,
     -- or when current target is missing/dead, or when another mob is significantly closer (>15 units closer).
     if (bestIsHittingMe and not curIsHittingMe) or curId == 0 or (curDist > 25 and bestDist < (curDist - 15)) then
@@ -25565,6 +25657,7 @@ local function combatTick()
         if reqTargetId and reqTargetId > 0 and (isSpawnAlive(reqTargetId)
             or (ctrl.auto_group_rez == true and runtime.isGroupRezCorpse(reqTargetId))) then
             if mq.TLO.Target.ID() ~= reqTargetId then
+                if runtime.noteOwnTarget then runtime.noteOwnTarget(reqTargetId) end
                 mq.cmdf('/target id %d', reqTargetId)
             end
         end
@@ -25692,6 +25785,7 @@ local function combatTick()
     end
     local forceId = runtime.forcedTargetId()
     if forceId and (mq.TLO.Target.ID() or 0) ~= forceId and setTarget(forceId) then
+        runtime.playerTarget = nil -- forcing a target is your newer choice
         stopMoving()
         pursuit.id = 0
         pursuit.lastNavTargetId = 0
@@ -25701,6 +25795,12 @@ local function combatTick()
         end
         print(string.format('\ay[MCAC]\ax Force target: switching to #%d (%s).',
             forceId, tostring(mq.TLO.Target.CleanName())))
+    end
+
+    local held = runtime.heldTarget()
+    if held and not forceId then
+        local curId = mq.TLO.Target.ID() or 0
+        if curId ~= held and not isHostileTarget(curId) then setTarget(held) end
     end
 
     local t = mq.TLO.Target
@@ -25736,7 +25836,7 @@ local function combatTick()
         if isIgnored(t.CleanName()) then
             haveNPC = false
             clearTarget()
-        elseif not isXTargetId(t.ID()) then
+        elseif not isXTargetId(t.ID()) and t.ID() ~= (runtime.heldTarget and runtime.heldTarget()) then
             local isPulling = (ctrl.submode == 'Camp')
             local minL = isPulling and (ctrl.pull_min_level or 1) or (ctrl.hunter_min_level or 1)
             local maxL = isPulling and (ctrl.pull_max_level or 100) or (ctrl.hunter_max_level or 100)
@@ -25883,14 +25983,15 @@ local function combatTick()
                     haveNPC = false
                     clearTarget()
                 elseif isXTargetId(tid) then
-                    if (distToId(tid) > (maxHuntXtarDist + 20) or runtime.anchorRejects(tid)) and not mq.TLO.Me.Combat() then
+                    if (distToId(tid) > (maxHuntXtarDist + 20) or runtime.anchorRejects(tid)) and not mq.TLO.Me.Combat()
+                        and tid ~= (runtime.heldTarget and runtime.heldTarget()) then
                         -- XTarget is beyond max chase range + buffer (or outside the
                         -- combat anchor circle) and not actively engaged in melee
                         haveNPC = false
                         clearTarget()
                         stopMoving()
                     end
-                elseif not isXTargetId(tid) and not mq.TLO.Me.Combat() then
+                elseif not isXTargetId(tid) and not mq.TLO.Me.Combat() and tid ~= (runtime.heldTarget and runtime.heldTarget()) then
                     local okZ, sz = pcall(function() return tspawn.Z() end)
                     local tooFarZ = okZ and sz and math.abs(sz - myZ) > (maxHuntZ + 15)
                     local tooFarDist = not isMoveActive() and distToId(tid) > dropDist
@@ -25923,7 +26024,7 @@ local function combatTick()
             if xtarId then
                 if pursuit.unreachableIds then pursuit.unreachableIds[xtarId] = nil end
                 local curId = haveNPC and mq.TLO.Target.ID() or 0
-                if curId ~= xtarId and (curId == 0 or not isXTargetId(curId)) then
+                if curId ~= xtarId and (curId == 0 or (not isXTargetId(curId) and curId ~= (runtime.heldTarget and runtime.heldTarget()))) then
                     stopMoving()
                     pursuit.id = 0
                     pursuit.lastNavTargetId = 0
@@ -25938,10 +26039,10 @@ local function combatTick()
             if haveNPC then
                 local curTid = mq.TLO.Target.ID() or 0
                 local isCurXtar = isXTargetId(curTid) or (xtarId and (curTid == xtarId or curTid == 0))
-                if runtime.pullHpRest and not isCurXtar then
+                if runtime.pullHpRest and not isCurXtar and curTid ~= (runtime.heldTarget and runtime.heldTarget()) then
                     clearTarget()
                     haveNPC = false
-                elseif not isCurXtar and not anyXtarAlive() and not mq.TLO.Me.Combat() and (ctrl.check_closer_mobs == nil or ctrl.check_closer_mobs) then
+                elseif not isCurXtar and not (runtime.heldTarget and runtime.heldTarget()) and not anyXtarAlive() and not mq.TLO.Me.Combat() and (ctrl.check_closer_mobs == nil or ctrl.check_closer_mobs) then
                     local curId = curTid
                     local closerId, candDist, curDist = checkCloserTarget(curId, nil, maxHuntZ, ctrl.hunter_min_level,
                         ctrl.hunter_max_level)
@@ -27998,6 +28099,7 @@ local function runMainLoop()
             local prevZone = runtime.lastZoneShort
             runtime.lastZoneShort = curZone
             if prevZone ~= nil then
+                runtime.playerTarget = nil
                 runtime.sungBuffs = {}; runtime.npcCastCounts = {}; runtime.npcSpellApplied = {}; runtime.npcSpellLastCast = {}; if runtime.onZoned then runtime.onZoned() end
                 if runtime.pluginManager and runtime.pluginManager.onZoned then runtime.pluginManager.onZoned(curZone) end
             end
@@ -28054,6 +28156,7 @@ local function runMainLoop()
                 memmed = true
             end
         end
+        runtime.loopStep('target watch', runtime.observeTarget)
         if ctrl.running and not memmed and (os.clock() - runtime.lastTick) > 0.4 then
             local ctT0 = os.clock()
             local ok, err = pcall(combatTick)

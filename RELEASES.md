@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.7
+
+- **Respect my target changes (new, off by default):** in Manual and Puller modes, an enemy you target yourself stays your target until it dies or you change it. MCAC no longer switches back to the old one, and in Puller mode your pick becomes the pull target. Assist modes are unchanged. Find it under Settings -> General Settings -> Combat Style & Positioning.
+
 ## 4.0.6
 
 - **Stand after Feign Death (new, off by default):** MCAC stands you up again after a feign it started, after a delay you set in tenths of a second. Optionally it also waits until no enemy is still on you, with a time limit. Feigns you do by hand are left alone. Find it under Settings -> General Settings -> Resting & Resource Management.
