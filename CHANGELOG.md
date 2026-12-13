@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-13
+
+- **4.0.8 -- Change: Respect my target changes (`lua/mcac/init.lua`)** now applies only in combat (attacking, combat state, or a hostile on XTarget). Out of combat it does nothing.
+
 ## 2026-12-12
 
 - **4.0.7 -- New: Respect my target changes (`lua/mcac/init.lua`).** Off by default, under Settings -> General Settings -> Combat Style & Positioning; Manual and Puller modes. An enemy you target is held until it dies or you change or clear your target: no switching for aggro, distance or XTarget, no restoring the old target after a cast and no forcing it back during one; in Puller it becomes the pull target. Any target change MCAC did not request counts as yours. Forcing a target from the Extended Target window replaces the pick; the combat anchor radius and Puller's faction filter still apply.

@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.8
+
+- **Respect my target changes** now works only in combat: while you are auto-attacking, in the combat state, or have a hostile on your Extended Target list. Out of combat it does nothing, your pick is released when the fight ends, and a mob you select before a fight does not count until you target it again in combat.
+
 ## 4.0.7
 
 - **Respect my target changes (new, off by default):** in Manual and Puller modes, an enemy you target yourself stays your target until it dies or you change it. MCAC no longer switches back to the old one, and in Puller mode your pick becomes the pull target. Assist modes are unchanged. Find it under Settings -> General Settings -> Combat Style & Positioning.

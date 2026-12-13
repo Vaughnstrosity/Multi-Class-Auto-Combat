@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.7'
+local VERSION           = '4.0.8'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -15719,7 +15719,7 @@ function UI.drawSettingsTab()
             runtime.saveLoadout(true)
         end
         if ImGui.IsItemHovered() then
-            UI.setTooltip('Manual and Puller modes. When you target an enemy yourself, MCAC stays on it until it dies\nor you change target again, and does not switch back to the old one. Assist modes are unaffected.')
+            UI.setTooltip('Manual and Puller modes, in combat only. When you target an enemy yourself, MCAC stays on it until it dies\nor you change target again, and does not switch back to the old one. Assist modes are unaffected.')
         end
         local cwmVal = ImGui.Checkbox('Cast While Moving##castWhileMoving', ctrl.cast_while_moving == true)
         if cwmVal ~= (ctrl.cast_while_moving == true) then
@@ -24528,8 +24528,14 @@ end
 -- "Respect my target changes" (Manual and Puller). The game does not say who
 -- changed the target, so MCAC notes its own requests; any other change is yours.
 function runtime.respectsTargets()
-    return ctrl.running and ctrl.respect_target_changes == true
-        and (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')
+    if not (ctrl.running and ctrl.respect_target_changes == true
+        and (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')) then return false end
+    -- only in combat: attacking, the game's combat state, or a hostile on XTarget
+    local fighting = false
+    pcall(function()
+        fighting = mq.TLO.Me.Combat() == true or mq.TLO.Me.CombatState() == 'COMBAT'
+    end)
+    return fighting or (runtime.countNPCXtarget and runtime.countNPCXtarget() > 0) or false
 end
 
 function runtime.noteOwnTarget(id)
