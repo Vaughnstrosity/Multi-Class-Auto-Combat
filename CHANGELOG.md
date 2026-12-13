@@ -1,5 +1,11 @@
 # MCAC Change Log
 
+## 2026-12-12
+
+- **4.0.6 -- New: Stand after Feign Death (`lua/mcac/init.lua`).** Off by default, under Settings -> General Settings -> Resting & Resource Management. MCAC stands you after a feign it started (spell, AA, skill, disc or clickie) once the delay has passed (0.1-30 s, in tenths). "Wait until aggro has cleared" also keeps you down while an enemy on the Extended Target list is still on you, up to "Stand anyway after" (5-120 s). A feign done by hand is left alone, and pausing leaves you down. Known limit: when MCAC's attempt does not take, a hand feign within the next 12 s is treated as MCAC's.
+
+- **4.0.6 -- Fix: MCAC no longer breaks its own feign death (`lua/mcac/init.lua`).** Movement is stopped before feigning, no other action or movement is sent while the feign holds, and a feign spell or AA finishing no longer turns auto-attack back on.
+
 ## 2026-12-09
 
 - **4.0.5 -- New: "ToT HP <=" trigger (`lua/mcac/init.lua`).** Fires when whoever the enemy is attacking is at or below the percentage. The enemy is the row's own target when it is hostile, otherwise your hostile target, otherwise the Main Assist's target. The row never fires when the enemy's target cannot be told. Available on every action tab and as a second trigger. It does not change who the action is used on.

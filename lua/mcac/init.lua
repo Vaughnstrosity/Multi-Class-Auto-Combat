@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.5'
+local VERSION           = '4.0.6'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -461,6 +461,10 @@ local function defaultCtrl()
         pet_assist_at            = 100,
         pet_hold_enabled         = true,
         cast_while_moving        = false,
+        fd_restand_enabled       = false,
+        fd_restand_sec           = 1.0,  -- tenths of a second
+        fd_restand_wait_aggro    = false,
+        fd_restand_max_sec       = 30,
         passthrough_targeting    = false,
         retarget_after_cast_start = false,
         pet_names              = {},   -- cls -> pet name learned from that class's last summon (pet names are unique per player on this server)
@@ -15985,6 +15989,46 @@ function UI.drawSettingsTab()
                 .. 'Automatically stands to fight if attacked (0 = disabled / pull at any HP).')
         end
 
+        accent(GOLD, 'Feign Death:')
+        local fdOn = ImGui.Checkbox('Stand after Feign Death##fdrestand', ctrl.fd_restand_enabled == true)
+        if fdOn ~= (ctrl.fd_restand_enabled == true) then
+            ctrl.fd_restand_enabled = fdOn
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('Stands you up again after MCAC feigns death (spell, AA, skill, disc or clickie).\nA feign you do by hand is left alone.')
+        end
+        if ctrl.fd_restand_enabled then
+            local curSec = tonumber(ctrl.fd_restand_sec) or 1.0
+            ImGui.SetNextItemWidth(UI.px(180))
+            local newSec = ImGui.SliderFloat('Stand after##fdsec', curSec, 0.1, 30.0, '%.1f s')
+            newSec = math.floor((tonumber(newSec) or curSec) * 10 + 0.5) / 10
+            if newSec ~= curSec then
+                ctrl.fd_restand_sec = newSec
+                runtime.saveLoadout(true)
+            end
+            if ImGui.IsItemHovered() then
+                UI.setTooltip('How long to stay down. Ctrl+click to type a value.')
+            end
+            local fdWait = ImGui.Checkbox('Wait until aggro has cleared##fdwait', ctrl.fd_restand_wait_aggro == true)
+            if fdWait ~= (ctrl.fd_restand_wait_aggro == true) then
+                ctrl.fd_restand_wait_aggro = fdWait
+                runtime.saveLoadout(true)
+            end
+            if ImGui.IsItemHovered() then
+                UI.setTooltip('Also stays down while an enemy on your Extended Target list is still on you.\nEnemies on the tank do not count.')
+            end
+            if ctrl.fd_restand_wait_aggro then
+                local curMax = tonumber(ctrl.fd_restand_max_sec) or 30
+                ImGui.SetNextItemWidth(UI.px(180))
+                local newMax = ImGui.SliderInt('Stand anyway after##fdmax', curMax, 5, 120, '%d s')
+                if newMax ~= curMax then
+                    ctrl.fd_restand_max_sec = newMax
+                    runtime.saveLoadout(true)
+                end
+            end
+        end
+
         accent(GOLD, 'Med Break Recovery System:')
         local mbVal = ImGui.Checkbox('Enable Med Break', ctrl.medbreak_enabled or false)
         if mbVal ~= (ctrl.medbreak_enabled or false) then
@@ -20136,12 +20180,90 @@ function runtime.noteNpcCast(id, name, spell)
     return durSec
 end
 
+function runtime.isFeigning()
+    local v = false
+    pcall(function() v = mq.TLO.Me.Feigning() == true end)
+    return v
+end
+
+-- A feign MCAC is about to send. Only these are stood up from automatically.
+function runtime.feignStarting()
+    stopMoving('feign death') -- moving would stand us straight back up
+    runtime.feign = { sentAt = os.clock() }
+end
+
+-- True while nothing else may be sent: down from MCAC's own feign, or it was
+-- sent so recently that the game may not show it yet.
+function runtime.feignHold()
+    local f = runtime.feign
+    if not f then return false end
+    if runtime.isFeigning() then return true end
+    return f.downAt == nil and (os.clock() - f.sentAt) < 1.0
+end
+
+-- True while an enemy on the Extended Target list is still on you.
+function runtime.mobStillOnMe()
+    local myId = mq.TLO.Me.ID() or 0
+    local slots = 13
+    pcall(function() slots = tonumber(mq.TLO.Me.XTargetSlots()) or 13 end)
+    for i = 1, slots do
+        local onMe = false
+        pcall(function()
+            local xt = mq.TLO.Me.XTarget(i)
+            local id = tonumber(xt.ID()) or 0
+            if id <= 0 or not isHostileTarget(id) then return end
+            local function is(read)
+                local ok, res = pcall(read)
+                return ok and res == true
+            end
+            onMe = is(function() return (tonumber(xt.PctAggro()) or 0) >= 100 end)
+                or is(function() return xt.TargetOfTarget.ID() == myId end)
+                or is(function() return xt.AggroHolder.ID() == myId end)
+        end)
+        if onMe then return true end
+    end
+    return false
+end
+
+-- Main-loop step (not combatTick, which is too coarse for tenths of a second).
+function runtime.tickFeignRestand()
+    local f = runtime.feign
+    if not f then return end
+    if not ctrl.running or mq.TLO.Me.Dead() then
+        runtime.feign = nil
+        return
+    end
+    local now = os.clock()
+    if not runtime.isFeigning() then
+        -- stood up again, or the feign never took
+        if f.downAt or (now - f.sentAt) > 12 then runtime.feign = nil end
+        return
+    end
+    f.downAt = f.downAt or now
+    if not ctrl.fd_restand_enabled then return end
+    local delay = tonumber(ctrl.fd_restand_sec) or 1.0
+    local down = now - f.downAt
+    if down < delay - 0.001 then return end
+    if ctrl.fd_restand_wait_aggro and down < math.max(tonumber(ctrl.fd_restand_max_sec) or 30, delay)
+        and runtime.mobStillOnMe() then
+        return
+    end
+    if f.standAt and (now - f.standAt) < 1.0 then return end -- retry if it did not take
+    f.standAt = now
+    print(string.format('\ag[MCAC]\ax Standing up after feign death (%.1f s).', down))
+    mq.cmd('/stand')
+end
+
 -- Stand up for an action that is about to be sent. Call this only after every
 -- refusal check: the combat loop calls the fire functions for each enabled
 -- entry whose condition is true, so standing any earlier keeps the character
 -- from ever sitting while an entry is on cooldown or unaffordable.
 function runtime.standToAct(name)
-    if (isSitting() or isDucking()) and not isFeignDeathAbility(name) then
+    if isFeignDeathAbility(name) then
+        if runtime.feignStarting then runtime.feignStarting() end
+        return
+    end
+    if isSitting() or isDucking() then
         mq.cmd('/stand')
         mq.delay(50)
     end
@@ -20168,6 +20290,7 @@ function runtime.restoreAfterInstantCast(orig, id, wasCasting)
 end
 
 function runtime.castGem(i, g, id)
+    if runtime.feignHold and runtime.feignHold() then return false end
     local isFD = isFeignDeathAbility(g and g.spell)
     if castTracker.isLockedOut(g.spell, id, g.kind) then return false end
     local maxC = tonumber(g and g.max_casts) or 0
@@ -20301,7 +20424,7 @@ function runtime.castGem(i, g, id)
             -- Spell has a cast time: keep target on ally until cast finishes, then restore combat target!
             runtime.restoreTargetId = orig
             castTracker.releaseTargetId = (not isDet) and orig or nil
-            castTracker.releaseAttack = wasAttacking == true
+            castTracker.releaseAttack = wasAttacking == true and not isFD
         elseif orig > 0 then
             mq.cmdf('/timed 1 /target id %d', orig)
         else
@@ -20351,6 +20474,7 @@ function runtime.noteAARefused(name)
 end
 
 function runtime.fireAA(name, a, id)
+    if runtime.feignHold and runtime.feignHold() then return false end
     if not name or name == '' then return false end
     if type(name) == 'string' then name = name:match('^%s*(.-)%s*$') end
     if not name or name == '' then return false end
@@ -20491,7 +20615,7 @@ function runtime.fireAA(name, a, id)
         if castMs > 0 or state == 'casting' then
             runtime.restoreTargetId = orig
             castTracker.releaseTargetId = (not isDet) and orig or nil
-            castTracker.releaseAttack = wasAttacking == true
+            castTracker.releaseAttack = wasAttacking == true and not isFD
         else
             runtime.restoreAfterInstantCast(orig, id, wasCasting)
         end
@@ -20762,6 +20886,7 @@ runtime.isSkillReady = function(name)
 end
 
 runtime.fireDisc = function(name, a, id)
+    if runtime.feignHold and runtime.feignHold() then return false end
     if not runtime.isDiscReady(name) then return false end
 
     local selfCast = (id == mq.TLO.Me.ID())
@@ -20827,6 +20952,7 @@ end
 
 runtime.fireSkill = function(name, a, id)
     if not name or name == '' then return false end
+    if runtime.feignHold and runtime.feignHold() then return false end
     local isFD = isFeignDeathAbility(name)
     if not runtime.isSkillReady(name) then return false end
 
@@ -20912,6 +21038,7 @@ end
 
 runtime.useClickie = function(c, id)
     if not c or not c.name or c.name == '' then return false end
+    if runtime.feignHold and runtime.feignHold() then return false end
     local effName = (c.spell and c.spell ~= '') and c.spell or c.name
     if castTracker.isLockedOut(effName, id, c.kind) then return false end
     local key = 'c_' .. c.name
@@ -21003,7 +21130,7 @@ runtime.useClickie = function(c, id)
         if castMs > 0 then
             runtime.restoreTargetId = orig
             castTracker.releaseTargetId = (not isDet) and orig or nil
-            castTracker.releaseAttack = wasAttacking == true
+            castTracker.releaseAttack = wasAttacking == true and not isFeignDeathAbility(effName)
         else
             runtime.restoreAfterInstantCast(orig, id, wasCasting)
         end
@@ -22007,6 +22134,7 @@ function runtime.pursuitHeadway(id, d)
 end
 
 function runtime.moveToward(id, dist, followOnly)
+    if runtime.feignHold and runtime.feignHold() then return false end
     local NAV_CONST = pursuit.NAV_CONST
     if not id or id <= 0 then return false end
     local d = distToId(id)
@@ -22689,6 +22817,7 @@ end
 
 -- Same idea for a fixed camp location (used returning from a pull).
 function runtime.moveTowardLoc(x, y, z, dist)
+    if runtime.feignHold and runtime.feignHold() then return false end
     dist = dist or 15
     if distToLoc(x, y, z) <= dist then
         stopMoving()
@@ -26247,7 +26376,8 @@ local function combatTick()
     end
     if not isPullStandBack then
         local isDraggingToCamp = (ctrl.mode == 'Puller' and ctrl.submode == 'Camp' and runtime.pullState == 'TO_CAMP')
-        if haveNPC and not isDraggingToCamp and autoAttackOk then
+        if haveNPC and not isDraggingToCamp and autoAttackOk
+            and not (runtime.feignHold and runtime.feignHold()) then
             local curDist = (tid > 0) and distToId(tid) or 999
             local maxReach
             if style == 'Melee' then
@@ -27902,9 +28032,11 @@ local function runMainLoop()
             runtime.pluginManager.tick()
             runtime.pluginTickMs = (os.clock() - pmT0) * 1000
         end
+        if runtime.feign then runtime.loopStep('feign restand', runtime.tickFeignRestand) end
         -- drain one queued spell-mem per pass, out of combat, while stationary, and while not casting
         local memmed = false
-        if next(runtime.pendingMem) ~= nil and not isCasting() and not mq.TLO.Me.Combat() and not mq.TLO.Me.Moving() and not (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+        if next(runtime.pendingMem) ~= nil and not isCasting() and not mq.TLO.Me.Combat() and not mq.TLO.Me.Moving() and not (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat())
+            and not (runtime.feignHold and runtime.feignHold()) then
             local maxG = getNumGems()
             local slot = nil
             for s = 1, maxG do
@@ -28000,7 +28132,7 @@ local function runMainLoop()
         runtime.loopPassAvgMs = runtime.loopPassAvgMs and (runtime.loopPassAvgMs * 0.9 + passMs * 0.1) or passMs
         if passMs > (runtime.loopPassMaxMs or 0) then runtime.loopPassMaxMs = passMs end
 
-        mq.delay(memmed and 200 or 150)
+        mq.delay((runtime.feign and ctrl.fd_restand_enabled) and 30 or (memmed and 200 or 150))
     end
 end
 

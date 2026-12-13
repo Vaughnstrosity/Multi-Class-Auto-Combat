@@ -4,6 +4,11 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.6
+
+- **Stand after Feign Death (new, off by default):** MCAC stands you up again after a feign it started, after a delay you set in tenths of a second. Optionally it also waits until no enemy is still on you, with a time limit. Feigns you do by hand are left alone. Find it under Settings -> General Settings -> Resting & Resource Management.
+- **Fix:** MCAC no longer breaks its own feign by moving, using another ability or turning auto-attack back on.
+
 ## 4.0.5
 
 - **New trigger, ToT HP <=:** fires when whoever the enemy is attacking is at or below your percentage. Available on spells, AAs, disciplines, abilities and clickies, and as an And / Or second trigger. The spell still goes to the target chosen on the line, so `F: Tank` heals the tank even if someone else has aggro.
