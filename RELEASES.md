@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.9
+
+- **Crash Trace (new, off by default):** helps find "Abnormal exception thrown from coroutine!" crashes. Turn it on with `/ac trace on` or the Crash Trace checkbox beside Log To File. MCAC then writes each step and game command to `mcac_trace_<character>.log` in the MacroQuest Logs folder before running it, and keeps the trace from a crashed run as `..._crash_<date>.log`. It adds constant disk writing, so leave it off unless you are hunting a crash. Update all of `lua/mcac`: this version adds the file `crash_trace.lua`.
+
 ## 4.0.8
 
 - **Respect my target changes** now works only in combat: while you are auto-attacking, in the combat state, or have a hostile on your Extended Target list. Out of combat it does nothing, your pick is released when the fight ends, and a mob you select before a fight does not count until you target it again in combat.

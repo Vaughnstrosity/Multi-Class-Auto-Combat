@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.8'
+local VERSION           = '4.0.9'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -438,6 +438,7 @@ local function defaultCtrl()
         zone_hazards             = {},
         debug_mode               = false,
         log_to_file              = false,
+        crash_trace              = false,
         scribed_only             = true,
         action_trained_only      = true,
         aa_purchased_only        = true,
@@ -709,6 +710,7 @@ local runtime = {
 
 function runtime.runCombatCategories(runners)
     for _, category in ipairs({ 'abilities', 'disciplines', 'priority_spells', 'clickies', 'spells' }) do
+        if runtime.trace then runtime.trace('tick: ' .. category) end
         runners[category]()
     end
 end
@@ -8126,6 +8128,7 @@ function runtime.initPluginManager()
     local PLUGIN_DIR_LIBRARIES = {
         ['init.lua'] = true,
         ['mcac_log.lua'] = true,
+        ['crash_trace.lua'] = true,
         ['mcac_id.lua'] = true,
     }
 
@@ -16217,6 +16220,19 @@ function UI.drawSettingsTab()
                 .. 'Diagnostic Logging on) every debug line to a per-character\n'
                 .. 'log file in the MacroQuest Logs folder. Plugin errors are\n'
                 .. 'recorded with full tracebacks. Rotates at 8 MB.')
+        end
+        ImGui.SameLine()
+        local traceVal = ImGui.Checkbox('Crash Trace', ctrl.crash_trace == true)
+        if traceVal ~= (ctrl.crash_trace == true) then
+            ctrl.crash_trace = traceVal
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip(
+                'For "Abnormal exception thrown from coroutine!" crashes. Writes each\n'
+                .. 'step and game command to mcac_trace_<character>.log in the\n'
+                .. 'MacroQuest Logs folder before running it. Adds constant disk\n'
+                .. 'writing: leave off unless you are hunting a crash.')
         end
         ImGui.SameLine()
         if ImGui.Button('Dump Diagnostics Now') then
@@ -25516,6 +25532,7 @@ function runtime.syncStickAutoPause()
 end
 
 local function combatTick()
+    if runtime.trace then runtime.trace('tick: start') end
     runtime.wpBeginTick()
     if runtime.syncStickAutoPause then runtime.syncStickAutoPause() end
     local fullStop = runtime.fullStop
@@ -25654,6 +25671,7 @@ local function combatTick()
 
     updatePetTracking()
 
+    if runtime.trace then runtime.trace('tick: cast state') end
     local isCastingNow = isCastingOrStarting()
 
     if isCastingNow then
@@ -25779,6 +25797,7 @@ local function combatTick()
     -- Mesh isolation recovery owns movement while it runs; the mode logic
     -- below would otherwise start its own movement (or stop ours) every tick.
     if runtime.checkMeshIsolation() then return end
+    if runtime.trace then runtime.trace('tick: target selection') end
 
     -- Extended Target window overrides. A forced spawn is targeted here, ahead
     -- of every mode's own selection, and held until forcedTargetId() releases
@@ -25857,6 +25876,7 @@ local function combatTick()
             haveNPC = false
         end
     end
+    if runtime.trace then runtime.trace('tick: mode movement') end
     local engage = false
     -- Manual mode with Stick off: we are fighting from where the player put us,
     -- so the approach timeout below must not mark the target unreachable.
@@ -26351,6 +26371,7 @@ local function combatTick()
     -- Target pursuit / approach timeout check:
     -- If we have an active target but cannot get in striking range or establish LoS after 15s,
     -- mark it unreachable and switch to a different mob.
+    if runtime.trace then runtime.trace('tick: approach check') end
     local inCombatNow = mq.TLO.Me.Combat() or mq.TLO.Me.AutoFire() or (mq.TLO.Me.CombatState and mq.TLO.Me.CombatState() == 'COMBAT')
     -- Assist Backline never closes on the mob, so "not in reach after 15 s" is
     -- its normal state; the watchdog would mark every target unreachable and
@@ -26459,6 +26480,7 @@ local function combatTick()
     --   Melee  -> /attack on at melee reach, optional Assist behind-positioning
     --   Ranged -> server #attackmode ranged + /attack on at ranged_dist (see runtime.engageRangedAttack)
     --   Spell  -> never auto-attacks; just holds ranged_dist, faces, and re-closes if the mob drifts
+    if runtime.trace then runtime.trace('tick: auto-attack') end
     local xtarActive = anyXtarAlive()
     local style = ctrl and ctrl.combat_style or 'Melee'
     local tid = mq.TLO.Target.ID() or 0
@@ -26602,6 +26624,7 @@ local function combatTick()
     -- If pet_hold_enabled is active and the character has pet classes, we issue:
     --   "#petcmd hold all" while out of combat / waiting for assist threshold to enable hold,
     --   "#petcmd attack all" once in combat and HP threshold is met.
+    if runtime.trace then runtime.trace('tick: pets') end
     local assistThreshold = ctrl.pet_assist_at or 100
     local canCommandPets = hasActivePet()
     local petHoldEnabled = (ctrl.pet_hold_enabled ~= false) and canCommandPets
@@ -26712,6 +26735,7 @@ local function combatTick()
     -- Walked in AAs-tab order so exclusion groups (runtime.aaGroupBusy) give
     -- the first-listed AA its turn first; once it fires, its siblings see the
     -- effect timer and wait.
+    if runtime.trace then runtime.trace('tick: AAs') end
     if combatReady then
         local wasCastingBeforeAAs = isCasting()
         for _, e in ipairs(runtime.sortedAAEntries()) do
@@ -27176,6 +27200,17 @@ local function mcacCommand(...)
     elseif cmd == 'debug' or cmd == 'debugmode' or cmd == 'diag' then
         ctrl.debug_mode = not ctrl.debug_mode
         print(string.format('\ag[MCAC]\ax Debug Mode: %s', ctrl.debug_mode and '\agENABLED (live combat telemetry)\ax' or '\arDISABLED\ax'))
+    elseif cmd == 'trace' or cmd == 'crashtrace' then
+        local sub = args[2] and string.lower(args[2]) or ''
+        if sub == 'on' or sub == '1' then
+            ctrl.crash_trace = true
+        elseif sub == 'off' or sub == '0' then
+            ctrl.crash_trace = false
+        else
+            ctrl.crash_trace = not ctrl.crash_trace
+        end
+        runtime.saveLoadout(true)
+        print(string.format('\ag[MCAC]\ax Crash trace: %s', ctrl.crash_trace and '\agON\ax' or '\arOFF\ax'))
     elseif cmd == 'log' or cmd == 'logfile' then
         local sub = args[2] and string.lower(args[2]) or ''
         if sub == 'on' or sub == '1' then
@@ -27209,6 +27244,7 @@ local function mcacCommand(...)
         print('  \ag/ac importbar | import\ax - Auto-populate spell lines from current spell gems')
         print('  \ag/ac debug\ax - Toggle live combat debug telemetry in chat')
         print('  \ag/ac log [on|off|path]\ax - Write all MCAC chat + debug output to a log file')
+        print('  \ag/ac trace [on|off]\ax - Record each step to a file, to find where a crash stops')
         print('  \ag/ac dump\ax - Write a one-shot diagnostic snapshot file (settings, state, recent log)')
         print('  \ag/ac status\ax - Print running state and mode')
         print('  \ag/ac compact | mini\ax - Toggle compact mini-window mode')
@@ -28008,6 +28044,7 @@ end
 -- script; same idea as the combatTick pcall. Chat output is throttled per step
 -- so an error that repeats every pass doesn't flood the window.
 function runtime.loopStep(label, fn, ...)
+    if runtime.trace then runtime.trace('step ' .. label) end
     local ok, err = pcall(fn, ...)
     if not ok then
         runtime.loopStepErrAt = runtime.loopStepErrAt or {}
@@ -28019,6 +28056,29 @@ function runtime.loopStep(label, fn, ...)
         pcall(tlog.error, 'loop', '%s failed: %s', label, tostring(err))
     end
     return ok
+end
+
+-- Crash Trace setting: start or stop mcac/crash_trace.lua to match it.
+function runtime.traceSync()
+    local ct = require('mcac.crash_trace')
+    local want = ctrl.crash_trace == true
+    if want == ct.active() then return end
+    if not want then
+        ct.stop()
+        runtime.trace = nil
+        return
+    end
+    local tag = tostring(mq.TLO.Me.CleanName() or 'unknown'):gsub('[^%w_-]', '_')
+    local path = tlog.resolveDir() .. '/mcac_trace_' .. tag .. '.log'
+    local ok, kept = ct.start(path, mq, runtime)
+    if kept then print('\ay[MCAC]\ax The last crash trace did not end cleanly; saved as \ay' .. kept .. '\ax') end
+    if ok then
+        runtime.trace = ct.mark
+        print('\ag[MCAC]\ax Crash trace \agON\ax -> \ay' .. path .. '\ax')
+    else
+        ctrl.crash_trace = false
+        print('\ar[MCAC]\ax Could not open the crash trace file: ' .. path)
+    end
 end
 
 -- True at character select, while loading, or without a character in the world.
@@ -28049,6 +28109,7 @@ local function runMainLoop()
         end
         if not open then break end
         tlog.tick()
+        if runtime.traceSync then runtime.loopStep('crash trace', runtime.traceSync) end
         -- per-pass cache key for memoized resolvers (maTargetId, maPcId,
         -- boxPeersInZone, the XTarget snapshot); UI frames between passes
         -- share the same value.
@@ -28137,7 +28198,9 @@ local function runMainLoop()
         end
         if runtime.pluginManager and runtime.pluginManager.tick then
             local pmT0 = os.clock()
+            if runtime.trace then runtime.trace('plugins tick') end
             runtime.pluginManager.tick()
+            if runtime.trace then runtime.trace('plugins done') end
             runtime.pluginTickMs = (os.clock() - pmT0) * 1000
         end
         if runtime.feign then runtime.loopStep('feign restand', runtime.tickFeignRestand) end
@@ -28165,7 +28228,9 @@ local function runMainLoop()
         runtime.loopStep('target watch', runtime.observeTarget)
         if ctrl.running and not memmed and (os.clock() - runtime.lastTick) > 0.4 then
             local ctT0 = os.clock()
+            if runtime.trace then runtime.trace('combat tick') end
             local ok, err = pcall(combatTick)
+            if runtime.trace then runtime.trace('combat tick done') end
             local ctMs = (os.clock() - ctT0) * 1000
             runtime.combatTickMs = ctMs
             runtime.combatTickAvgMs = runtime.combatTickAvgMs and (runtime.combatTickAvgMs * 0.9 + ctMs * 0.1) or ctMs
@@ -28173,6 +28238,7 @@ local function runMainLoop()
                 print('\ar[MCAC error]\ax combatTick failed: ' .. tostring(err))
             end
             if runtime.pluginManager and runtime.pluginManager.onCombatTick then
+                if runtime.trace then runtime.trace('plugins combat tick') end
                 pcall(function()
                     local tId = 0
                     pcall(function() tId = mq.TLO.Target.ID() or 0 end)
@@ -28253,6 +28319,7 @@ function runtime.onMainLoopError(err)
     tlog.error('crash', 'main loop error:\n%s', runtime.lastCrash)
     pcall(runtime.dumpDiagnostics, true)
     tlog.close('crash')
+    require('mcac.crash_trace').stop() -- a Lua error: already logged in full
     if runtime.fullStop then pcall(runtime.fullStop) end
     return runtime.lastCrash
 end
@@ -28262,3 +28329,4 @@ runtime.finishGroupCureProbe()
 if runtime.fullStop then pcall(runtime.fullStop) end -- attack / nav / stick were left running on window close
 runtime.saveLoadout(true, true)
 tlog.close('script exit')
+require('mcac.crash_trace').stop()

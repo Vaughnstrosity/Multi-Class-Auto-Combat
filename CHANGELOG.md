@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-14
+
+- **4.0.9 -- New: Crash Trace (`lua/mcac/crash_trace.lua`).** Off by default (`/ac trace on` or the checkbox beside Log To File). Writes each step and game command to `mcac_trace_<character>.log` before running it, to find where "Abnormal exception thrown from coroutine!" stops the script. A trace that did not end cleanly is kept as `..._crash_<date>.log`.
+
 ## 2026-12-13
 
 - **4.0.8 -- Change: Respect my target changes (`lua/mcac/init.lua`)** now applies only in combat (attacking, combat state, or a hostile on XTarget). Out of combat it does nothing.
