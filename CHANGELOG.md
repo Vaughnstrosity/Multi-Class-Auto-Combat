@@ -2,6 +2,8 @@
 
 ## 2026-12-14
 
+- **4.0.10 -- New: spell list from the client's `spells_us.txt` (`lua/mcac/spell_list.lua`).** MCAC reads `<EverQuest folder>\spells_us.txt` at start-up and adds every spell it lists, for all classes and levels, to the built-in list (which stops at level 65). The result is cached in `mcac_spells_cache.lua` and used again until the client file changes size. `Rebuild list` button beside Scribed, or `/ac spelllist rebuild`. The spell Lvl filter's maximum follows the highest level found, and now defaults to your character's level. If the file is not found, the built-in list is used as before.
+
 - **4.0.9 -- New: Crash Trace (`lua/mcac/crash_trace.lua`).** Off by default (`/ac trace on` or the checkbox beside Log To File). Writes each step and game command to `mcac_trace_<character>.log` before running it, to find where "Abnormal exception thrown from coroutine!" stops the script. A trace that did not end cleanly is kept as `..._crash_<date>.log`.
 
 ## 2026-12-13

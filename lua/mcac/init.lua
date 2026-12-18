@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.9'
+local VERSION           = '4.0.10'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -5023,8 +5023,14 @@ local function filteredSpells(abbr)
         local nm, lv, bene, dbKind = row[1], row[2], row[3], row[4]
         if not isDisciplineSpell(abbr, nm) then
             if lv >= lvlMin and lv <= lvlMax and (not scribedOnly or isScribed(nm)) then
-                local kind = mapTLOCategoryToKind(nil, nm)
-                if not kind or kind == 'other' then kind = dbKind or 'other' end
+                runtime.kindMemo = runtime.kindMemo or {}
+                local kind = runtime.kindMemo[nm]
+                if kind == nil then
+                    kind = mapTLOCategoryToKind(nil, nm) or false
+                    runtime.kindMemo[nm] = kind
+                end
+                if not kind or kind == 'other' then kind = nil end
+                if not kind then kind = dbKind or 'other' end
                 local label       = KIND_LABEL[kind]
                 names[#names + 1] = label and string.format('%s  (L%d) [%s]', nm, lv, label)
                     or string.format('%s  (L%d)', nm, lv)
@@ -6055,6 +6061,7 @@ function runtime.applyEntry(e)
     if type(e) ~= 'table' then return end
     if type(e.classes) == 'table' and #e.classes > 0 then myClasses = e.classes end
     lvlMin = e.lvlMin or lvlMin; lvlMax = e.lvlMax or lvlMax
+    if lvlMax == 65 and runtime.defaultLvlMax then lvlMax = runtime.defaultLvlMax() end
     clearFilteredSpellsCache()
     loadout.gems = {}
     if type(e.gems) == 'table' then
@@ -7401,7 +7408,7 @@ function runtime.onCharacterChanged()
     loadout = { gems = {}, aas = {}, discs = {}, actions = {}, clickies = {} }
     ctrl = defaultCtrl()
     runtime.pullState = 'IDLE'; runtime.pullTargetId = 0
-    lvlMin, lvlMax = 1, 65
+    lvlMin, lvlMax = 1, (runtime.defaultLvlMax and runtime.defaultLvlMax() or 65)
     if ALLDATA[myName] then
         runtime.applyEntry(ALLDATA[myName])
         scanKnownDiscs()
@@ -8129,6 +8136,7 @@ function runtime.initPluginManager()
         ['init.lua'] = true,
         ['mcac_log.lua'] = true,
         ['crash_trace.lua'] = true,
+        ['spell_list.lua'] = true,
         ['mcac_id.lua'] = true,
     }
 
@@ -10606,7 +10614,7 @@ function UI.drawGemTabHeader(gemsTable)
     if playerMaxLvl < 1 then playerMaxLvl = 65 end
     local newLvlMax = ImGui.InputInt('##lmax', lvlMax, 0, 0)
     if newLvlMax < 1 then newLvlMax = 1 end
-    if newLvlMax > 65 then newLvlMax = 65 end
+    if newLvlMax > (runtime.spellMaxLevel or 65) then newLvlMax = runtime.spellMaxLevel or 65 end
     if ImGui.IsItemHovered() then ImGui.SetTooltip(string.format('Maximum spell level (current character level: %d).', playerMaxLvl)) end
     if newLvlMax ~= lvlMax then lvlMax = newLvlMax; clearFilteredSpellsCache() end
     if lvlMin > lvlMax then lvlMin = lvlMax end
@@ -10619,6 +10627,12 @@ function UI.drawGemTabHeader(gemsTable)
     end
     if ImGui.IsItemHovered() then
         ImGui.SetTooltip('Only show spells in your spellbook. Turn off to browse all.')
+    end
+    ImGui.SameLine()
+    if ImGui.SmallButton('Rebuild list##spellList') then runtime.spellListRebuild = true end
+    if ImGui.IsItemHovered() then
+        UI.setTooltip('Re-read the spell list from the EverQuest folder\'s spells_us.txt (done automatically at start-up).\n'
+            .. tostring(runtime.spellListStatus or 'Not loaded yet.'))
     end
 
     ImGui.SameLine(); ImGui.TextDisabled('| Rebuff:')
@@ -27200,6 +27214,13 @@ local function mcacCommand(...)
     elseif cmd == 'debug' or cmd == 'debugmode' or cmd == 'diag' then
         ctrl.debug_mode = not ctrl.debug_mode
         print(string.format('\ag[MCAC]\ax Debug Mode: %s', ctrl.debug_mode and '\agENABLED (live combat telemetry)\ax' or '\arDISABLED\ax'))
+    elseif cmd == 'spelllist' then
+        if args[2] and string.lower(args[2]) == 'rebuild' then
+            runtime.spellListRebuild = true
+            print('\ag[MCAC]\ax Rebuilding the spell list from spells_us.txt...')
+        else
+            print('\ag[MCAC]\ax Spell list: ' .. tostring(runtime.spellListStatus or 'not loaded yet'))
+        end
     elseif cmd == 'trace' or cmd == 'crashtrace' then
         local sub = args[2] and string.lower(args[2]) or ''
         if sub == 'on' or sub == '1' then
@@ -27244,6 +27265,7 @@ local function mcacCommand(...)
         print('  \ag/ac importbar | import\ax - Auto-populate spell lines from current spell gems')
         print('  \ag/ac debug\ax - Toggle live combat debug telemetry in chat')
         print('  \ag/ac log [on|off|path]\ax - Write all MCAC chat + debug output to a log file')
+        print('  \ag/ac spelllist [rebuild]\ax - Show, or rebuild, the spell list read from the client spells_us.txt')
         print('  \ag/ac trace [on|off]\ax - Record each step to a file, to find where a crash stops')
         print('  \ag/ac dump\ax - Write a one-shot diagnostic snapshot file (settings, state, recent log)')
         print('  \ag/ac status\ax - Print running state and mode')
@@ -28058,6 +28080,50 @@ function runtime.loopStep(label, fn, ...)
     return ok
 end
 
+-- Spell list from the client's spells_us.txt (see mcac/spell_list.lua). The built-in
+-- list stops at level 65; this adds every spell the client file knows, for all classes.
+function runtime.spellListLoad(force)
+    local SL = require('mcac.spell_list')
+    local base
+    pcall(function() base = mq.TLO.EverQuest.Path() end)
+    if not base or tostring(base) == '' or tostring(base) == 'NULL' then
+        runtime.spellListStatus = 'EverQuest folder not found; using the built-in list (level 65 and below)'
+        return false
+    end
+    local path = tostring(base):gsub('[/\\]+$', '') .. '/spells_us.txt'
+    local size = SL.fileSize(path)
+    if not size then
+        runtime.spellListStatus = 'spells_us.txt not found in ' .. tostring(base) .. '; using the built-in list'
+        return false
+    end
+    local cachePath = mq.configDir .. '/mcac_spells_cache.lua'
+    local byClass = (not force) and SL.load(cachePath, size) or nil
+    local from = 'cache'
+    if not byClass then
+        from = 'spells_us.txt'
+        local err
+        byClass, err = SL.build(path, function() mq.delay(1) end)
+        if not byClass then
+            runtime.spellListStatus = 'could not read spells_us.txt: ' .. tostring(err)
+            return false
+        end
+        SL.save(cachePath, size, byClass)
+    end
+    local added, maxLevel = SL.merge(DATA.spells, byClass)
+    runtime.spellMaxLevel = math.max(65, maxLevel)
+    runtime.kindMemo = {}
+    clearFilteredSpellsCache()
+    runtime.spellListStatus = string.format('%d spells added from %s (up to level %d)', added, from, runtime.spellMaxLevel)
+    print('\ag[MCAC]\ax Spell list: ' .. runtime.spellListStatus)
+    return true
+end
+
+function runtime.defaultLvlMax()
+    local lv = 65
+    pcall(function() lv = tonumber(mq.TLO.Me.Level()) or 65 end)
+    return math.min(math.max(65, lv), runtime.spellMaxLevel or 65)
+end
+
 -- Crash Trace setting: start or stop mcac/crash_trace.lua to match it.
 function runtime.traceSync()
     local ct = require('mcac.crash_trace')
@@ -28110,6 +28176,11 @@ local function runMainLoop()
         if not open then break end
         tlog.tick()
         if runtime.traceSync then runtime.loopStep('crash trace', runtime.traceSync) end
+        if not runtime.spellListTried or runtime.spellListRebuild then
+            local force = runtime.spellListRebuild == true
+            runtime.spellListTried, runtime.spellListRebuild = true, false
+            runtime.loopStep('spell list', runtime.spellListLoad, force)
+        end
         -- per-pass cache key for memoized resolvers (maTargetId, maPcId,
         -- boxPeersInZone, the XTarget snapshot); UI frames between passes
         -- share the same value.

@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.0.10
+
+- **Spells above level 65 (new):** MCAC now reads the `spells_us.txt` in your EverQuest folder at start-up and adds every spell it lists, for all classes and levels, to the built-in list, which stopped at 65. New expansions are picked up after a client patch, with nothing to download. The result is cached; use the new Rebuild list button beside Scribed, or `/ac spelllist rebuild`, to re-read it. The spell Lvl filter now goes up to the highest level found and defaults to your character level. If the file is not found, the built-in list is used as before. Update all of `lua/mcac`: this version adds the file `spell_list.lua`.
+
 ## 4.0.9
 
 - **Crash Trace (new, off by default):** helps find "Abnormal exception thrown from coroutine!" crashes. Turn it on with `/ac trace on` or the Crash Trace checkbox beside Log To File. MCAC then writes each step and game command to `mcac_trace_<character>.log` in the MacroQuest Logs folder before running it, and keeps the trace from a crashed run as `..._crash_<date>.log`. It adds constant disk writing, so leave it off unless you are hunting a crash. Update all of `lua/mcac`: this version adds the file `crash_trace.lua`.
