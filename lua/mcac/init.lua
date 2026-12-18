@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.1.0'
+local VERSION           = '4.1.1'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -14166,7 +14166,7 @@ function UI.drawControlTab()
             runtime.saveLoadout(true)
         end
         if ImGui.IsItemHovered() then
-            UI.setTooltip('A hostile that newly appears on your Extended Target window mid-fight is an add: MCAC switches to it\n(lowest level first, nearest on a tie), kills every add, then returns to the original target.\nMobs already on XTarget when the fight began are not adds. A target you pick yourself wins while\n"Respect my target changes" is on. Puller only acts once the pull is home (Fighting).\nA cast in progress keeps its target and finishes.\nAdds farther than Max XTarget Chase Range are left alone until they come within it.')
+            UI.setTooltip('A hostile that newly appears on your Extended Target window mid-fight is an add: MCAC switches to it\n(lowest level first, nearest on a tie), kills every add, then returns to the original target.\nMobs already on XTarget when the fight began are not adds. A target you held before the adds appeared does not stop it;\na new pick of yours during the add fight does (with "Respect my target changes" on). Puller only acts once the pull is home (Fighting).\nA cast in progress keeps its target and finishes.\nAdds farther than Max XTarget Chase Range are left alone until they come within it.')
         end
         UI.drawListSection({
             id = 'adds', title = 'Kill Adds First: Only For These NPCs',
@@ -25161,7 +25161,15 @@ function runtime.killAddsFirst()
     end
     if not triggered then return false end
     if ctrl.mode == 'Puller' and runtime.pullState ~= 'FIGHTING' then return false end
-    if runtime.heldTarget and runtime.heldTarget() then return false end
+    -- A target you already held when the adds showed up does not block them;
+    -- a newer pick of yours during the add fight does.
+    local held = runtime.heldTarget and runtime.heldTarget()
+    if held and next(st.adds) then
+        if st.heldIgnored == nil then st.heldIgnored = held end
+        if held ~= st.heldIgnored then return false end
+    elseif not next(st.adds) then
+        st.heldIgnored = nil
+    end
     if runtime.forcedTargetId() then return false end
 
     local curId = mq.TLO.Target.ID() or 0

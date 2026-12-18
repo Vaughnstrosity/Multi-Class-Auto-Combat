@@ -2,6 +2,8 @@
 
 ## 2026-12-17
 
+- **4.1.1 -- Fix: Kill adds first no longer yields to a target you held before the adds appeared (`lua/mcac/init.lua`).** With Respect my target changes on, targeting the raid mob made it a held target and the add switch stood down, so clones were detected but never targeted. The earlier hold is now remembered and ignored; MCAC switches to the adds and returns to it afterwards. A new pick of yours during the add fight still wins until the adds are cleared.
+
 - **4.1.0 -- New: Kill adds first (`lua/mcac/init.lua`).** Manual and Puller modes, Control tab. A hostile that newly appears on the Extended Target window mid-fight (tracked by spawn ID, so same-name clones count) is an add; MCAC switches to it (lowest level first, nearest on a tie), kills every add, then returns to the original target. Mobs already on XTarget when the fight began are the baseline. Adds beyond Max XTarget Chase Range are left alone until they come within it. A target you pick yourself wins while Respect my target changes is on; Puller acts only once the pull is home. A cast in progress keeps its target and finishes. New list `Kill Adds First: Only For These NPCs` (Universal and per zone, like the pull/ignore lists) turns the feature on while a listed name is on XTarget, even with the box unchecked. The Pull/Ignore list section drawing is now shared (`UI.drawListSection`).
 
 ## 2026-12-14

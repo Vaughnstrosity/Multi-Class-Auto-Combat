@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.1.1
+
+- **Kill adds first fix:** it did nothing if you had targeted the raid mob yourself with Respect my target changes on (your target counted as a pick to respect). Now a target you held before the adds appeared does not stop the switch: MCAC kills the adds and goes back to it. If you pick a different target yourself during the add fight, that still wins until the adds are cleared.
+
 ## 4.1.0
 
 - **Kill adds first (new):** Manual and Puller modes, Control tab. When a new enemy joins your Extended Target window mid-fight, MCAC switches to it (lowest level first, nearest on a tie), kills all the adds, then goes back to the original target. Adds are tracked by spawn ID, so clones with the same name as the boss count. Adds farther away than Max XTarget Chase Range are ignored until they come within it. A cast in progress finishes on its own target. Your own target picks win while Respect my target changes is on, and Puller only does this once the pull is home. A new list, Kill Adds First: Only For These NPCs (Universal or per zone), turns the feature on only while a listed mob is on your XTarget, so raid fights can use it without it being on everywhere.
