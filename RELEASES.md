@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.1.0
+
+- **Kill adds first (new):** Manual and Puller modes, Control tab. When a new enemy joins your Extended Target window mid-fight, MCAC switches to it (lowest level first, nearest on a tie), kills all the adds, then goes back to the original target. Adds are tracked by spawn ID, so clones with the same name as the boss count. Adds farther away than Max XTarget Chase Range are ignored until they come within it. A cast in progress finishes on its own target. Your own target picks win while Respect my target changes is on, and Puller only does this once the pull is home. A new list, Kill Adds First: Only For These NPCs (Universal or per zone), turns the feature on only while a listed mob is on your XTarget, so raid fights can use it without it being on everywhere.
+
 ## 4.0.10
 
 - **Spells above level 65 (new):** MCAC now reads the `spells_us.txt` in your EverQuest folder at start-up and adds every spell it lists, for all classes and levels, to the built-in list, which stopped at 65. New expansions are picked up after a client patch, with nothing to download. The result is cached; use the new Rebuild list button beside Scribed, or `/ac spelllist rebuild`, to re-read it. The spell Lvl filter now goes up to the highest level found and defaults to your character level. If the file is not found, the built-in list is used as before. Update all of `lua/mcac`: this version adds the file `spell_list.lua`.

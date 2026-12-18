@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-17
+
+- **4.1.0 -- New: Kill adds first (`lua/mcac/init.lua`).** Manual and Puller modes, Control tab. A hostile that newly appears on the Extended Target window mid-fight (tracked by spawn ID, so same-name clones count) is an add; MCAC switches to it (lowest level first, nearest on a tie), kills every add, then returns to the original target. Mobs already on XTarget when the fight began are the baseline. Adds beyond Max XTarget Chase Range are left alone until they come within it. A target you pick yourself wins while Respect my target changes is on; Puller acts only once the pull is home. A cast in progress keeps its target and finishes. New list `Kill Adds First: Only For These NPCs` (Universal and per zone, like the pull/ignore lists) turns the feature on while a listed name is on XTarget, even with the box unchecked. The Pull/Ignore list section drawing is now shared (`UI.drawListSection`).
+
 ## 2026-12-14
 
 - **4.0.10 -- New: spell list from the client's `spells_us.txt` (`lua/mcac/spell_list.lua`).** MCAC reads `<EverQuest folder>\spells_us.txt` at start-up and adds every spell it lists, for all classes and levels, to the built-in list (which stops at level 65). The result is cached in `mcac_spells_cache.lua` and used again until the client file changes size. `Rebuild list` button beside Scribed, or `/ac spelllist rebuild`. The spell Lvl filter's maximum follows the highest level found, and now defaults to your character's level. If the file is not found, the built-in list is used as before.

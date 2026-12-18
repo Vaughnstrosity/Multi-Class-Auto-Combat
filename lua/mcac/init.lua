@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.0.10'
+local VERSION           = '4.1.0'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -467,6 +467,7 @@ local function defaultCtrl()
         fd_restand_wait_aggro    = false,
         fd_restand_max_sec       = 30,
         respect_target_changes   = false,
+        kill_adds_first          = false,
         passthrough_targeting    = false,
         retarget_after_cast_start = false,
         pet_names              = {},   -- cls -> pet name learned from that class's last summon (pet names are unique per player on this server)
@@ -680,6 +681,8 @@ local runtime = {
     -- shared across characters). Effective list = universal + current zone.
     zoneIgnore = {},
     zonePull = {},
+    addsList = {},
+    zoneAdds = {},
     -- Per-spawn XTarget overrides set from the Extended Target window
     -- (session-only: spawn ids are transient). xtForceId is the one mob the
     -- engine stays on until it dies; xtIgnoreIds is a set of spawn ids the
@@ -6415,6 +6418,8 @@ function runtime.loadAll()
     ALLDATA = {}
     runtime.ignoreList = {}
     runtime.pullList = {}
+    runtime.addsList = {}
+    runtime.zoneAdds = {}
     local t = nil
     if myName then
         local path = runtime.loadoutFilePath()
@@ -6457,6 +6462,8 @@ function runtime.loadAll()
     ALLDATA = t
     if type(ALLDATA.__ignore) == 'table' then runtime.ignoreList = ALLDATA.__ignore end
     if type(ALLDATA.__pullList) == 'table' then runtime.pullList = ALLDATA.__pullList end
+    if type(ALLDATA.__addsList) == 'table' then runtime.addsList = ALLDATA.__addsList end
+    if type(ALLDATA.__zoneAdds) == 'table' then runtime.zoneAdds = ALLDATA.__zoneAdds end
     if type(ALLDATA.__zoneIgnore) == 'table' then runtime.zoneIgnore = ALLDATA.__zoneIgnore end
     if type(ALLDATA.__zonePull) == 'table' then runtime.zonePull = ALLDATA.__zonePull end
     if type(ALLDATA.__zoneHazards) == 'table' then ctrl.zone_hazards = ALLDATA.__zoneHazards end
@@ -6508,6 +6515,8 @@ runtime.saveLoadout = function(silent, force)
     if myName then ALLDATA[myName] = runtime.collectEntry() end
     ALLDATA.__ignore = runtime.ignoreList
     ALLDATA.__pullList = runtime.pullList
+    ALLDATA.__addsList = runtime.addsList
+    ALLDATA.__zoneAdds = runtime.zoneAdds
     ALLDATA.__zoneIgnore = runtime.zoneIgnore
     ALLDATA.__zonePull = runtime.zonePull
     ALLDATA.__zoneHazards = ctrl.zone_hazards
@@ -6601,6 +6610,47 @@ function runtime.removePull(name, zone)
     listRemove(zone and runtime.zoneListFor(runtime.zonePull) or runtime.pullList, name)
     runtime.saveLoadout(true)
     print('\ag[MCAC]\ax removed from ' .. (zone and 'zone ' or '') .. 'pull list: ' .. name)
+end
+
+-- "Kill adds first" list: fights against these names switch the feature on.
+function runtime.isAddsListed(name, zone)
+    if not name or name == '' then return false end
+    if zone then return listHas(runtime.zoneListFor(runtime.zoneAdds), name) end
+    return listHas(runtime.addsList, name)
+end
+function runtime.addAddsList(name, zone)
+    if not name or name == '' or runtime.isAddsListed(name, zone) then return end
+    local list, label = runtime.addsList, 'kill-adds-first list'
+    if zone then
+        list = runtime.zoneListFor(runtime.zoneAdds, true)
+        if not list then return end
+        label = 'zone kill-adds-first list (' .. runtime.curZoneShort() .. ')'
+    end
+    table.insert(list, name)
+    table.sort(list)
+    runtime.saveLoadout(true)
+    print('\ag[MCAC]\ax added to ' .. label .. ': ' .. name)
+end
+function runtime.removeAddsList(name, zone)
+    listRemove(zone and runtime.zoneListFor(runtime.zoneAdds) or runtime.addsList, name)
+    runtime.saveLoadout(true)
+    print('\ag[MCAC]\ax removed from ' .. (zone and 'zone ' or '') .. 'kill-adds-first list: ' .. name)
+end
+-- True when `name` is on the universal or this zone's list (same word-boundary
+-- match as the pull list: "a rat" matches "a rat king", not "a ratman").
+function runtime.addsListMatches(name)
+    if not name or name == '' then return false end
+    local lower = tostring(name):lower()
+    local function hit(list)
+        for _, n in ipairs(list or {}) do
+            local ln = tostring(n):lower()
+            if ln ~= '' and (lower == ln or (lower:sub(1, #ln) == ln and lower:sub(#ln + 1, #ln + 1):match('^[%s%p]?$'))) then
+                return true
+            end
+        end
+        return false
+    end
+    return hit(runtime.addsList) or hit(runtime.zoneListFor(runtime.zoneAdds))
 end
 
 -- Auto-Accept (group / trade / dzadd) lives in the auto_accept plugin (lua/mcac/auto_accept.lua).
@@ -7368,7 +7418,8 @@ local function loadoutSig()
     p[#p + 1] = table.concat(ctrlParts, '~')
     if runtime.ignoreList then p[#p + 1] = 'ignore:' .. table.concat(runtime.ignoreList, ',') end
     if runtime.pullList then p[#p + 1] = 'pull:' .. table.concat(runtime.pullList, ',') end
-    for _, pair in ipairs({ { 'zignore:', runtime.zoneIgnore }, { 'zpull:', runtime.zonePull } }) do
+    if runtime.addsList then p[#p + 1] = 'adds:' .. table.concat(runtime.addsList, ',') end
+    for _, pair in ipairs({ { 'zignore:', runtime.zoneIgnore }, { 'zpull:', runtime.zonePull }, { 'zadds:', runtime.zoneAdds } }) do
         local zkeys = {}
         for zs in pairs(pair[2] or {}) do zkeys[#zkeys + 1] = zs end
         table.sort(zkeys)
@@ -13184,6 +13235,100 @@ function runtime.removeCustomAssist(targetNameOrId)
 end
 
 -- UI: control tab
+-- One list section (Universal | zone toggle, add controls, picker, frame).
+function UI.drawListSection(o, curZoneName)
+    accent(GOLD, o.title)
+    accent(MUTED, o.hint)
+
+    local zoneSel = runtime[o.scopeKey] == true
+    for idx = 1, 2 do
+        local isZone = (idx == 2)
+        local selected = (isZone == zoneSel)
+        if idx == 2 then ImGui.SameLine() end
+        if selected then
+            ImGui.PushStyleColor(ImGuiCol.Button, 0.08, 0.32, 0.72, 1.0)
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, 0.12, 0.42, 0.88, 1.0)
+            ImGui.PushStyleColor(ImGuiCol.ButtonActive, 0.06, 0.25, 0.60, 1.0)
+        end
+        local label = (isZone and curZoneName or 'Universal') .. '##' .. o.id .. 'scope' .. idx
+        if ImGui.Button(label, UI.px(isZone and 150 or 110), UI.px(22)) then
+            runtime[o.scopeKey] = isZone
+            zoneSel = isZone
+        end
+        if selected then ImGui.PopStyleColor(3) end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip(isZone
+                and ('Entries for ' .. curZoneName .. ' only. Applied in addition to the Universal list.')
+                or 'Entries that apply in every zone.')
+        end
+    end
+
+    if ImGui.Button(o.curLabel .. '##' .. o.id .. 'Cur', UI.px(170), UI.px(24)) then
+        local nm
+        pcall(function() nm = mq.TLO.Target.CleanName() end)
+        if nm and nm ~= '' then
+            if o.stopAttack and mq.TLO.Me.Combat() then mq.cmd('/attack off') end
+            o.addFn(nm, zoneSel)
+        else
+            print('\ay[MCAC]\ax no target selected.')
+        end
+    end
+    ImGui.SameLine()
+    ImGui.SetNextItemWidth(UI.px(180))
+    runtime[o.inputKey] = ImGui.InputText('##' .. o.id .. 'AddInput', runtime[o.inputKey] or '')
+    ImGui.SameLine()
+    if ImGui.Button('Add##' .. o.id .. 'AddBtn') then
+        if runtime[o.inputKey] and runtime[o.inputKey] ~= '' then
+            o.addFn(runtime[o.inputKey], zoneSel); runtime[o.inputKey] = ''
+        end
+    end
+    ImGui.SameLine()
+    local popId = 'pick_' .. o.id
+    if ImGui.Button('Pick...##' .. o.id .. 'PickBtn') then ImGui.OpenPopup(popId) end
+    if ImGui.IsItemHovered() then
+        UI.setTooltip('Choose from the NPCs currently spawned in this zone (count shown in brackets).\nClick a name to add it to the selected list; names already listed are hidden.')
+    end
+    if ImGui.BeginPopup(popId) then
+        ImGui.Text('NPCs in ' .. curZoneName .. ' -> ' .. (zoneSel and curZoneName or 'Universal'))
+        ImGui.SetNextItemWidth(UI.px(320))
+        local fk = o.id .. 'PickFilter'
+        runtime[fk] = ImGui.InputText('##' .. o.id .. 'PickFilterInput', runtime[fk] or '')
+        local filt = (runtime[fk] or ''):lower()
+        local listed = {}
+        for _, n in ipairs(o.uniList() or {}) do listed[n] = true end
+        for _, n in ipairs(runtime.zoneListFor(runtime[o.storeKey]) or {}) do listed[n] = true end
+        if ImGui.BeginChild('##' .. o.id .. 'PickList', UI.px(320), UI.px(220), true) then
+            local shown = 0
+            for _, e in ipairs(runtime.zoneNpcNames()) do
+                if not listed[e.name] and (filt == '' or e.name:lower():find(filt, 1, true)) then
+                    shown = shown + 1
+                    local lbl = string.format('%s (%d)##%s_%s', e.name, e.count, o.id, e.name)
+                    if ImGui.Selectable(lbl, false, (ImGuiSelectableFlags and ImGuiSelectableFlags.DontClosePopups) or 0) then
+                        o.addFn(e.name, zoneSel)
+                    end
+                end
+            end
+            if shown == 0 then ImGui.TextDisabled('(no matching NPCs)') end
+        end
+        ImGui.EndChild()
+        ImGui.EndPopup()
+    end
+
+    local list = zoneSel and (runtime.zoneListFor(runtime[o.storeKey]) or {}) or (o.uniList() or {})
+    if ImGui.BeginChild(o.id .. 'Frame', 0, UI.px(90), true) then
+        if #list == 0 then
+            ImGui.TextDisabled(zoneSel and ('(nothing listed for ' .. curZoneName .. ')') or o.emptyText)
+        end
+        for i, nm in ipairs(list) do
+            ImGui.PushID(o.id .. (zoneSel and '_z' or '_u') .. i)
+            if ImGui.Button('x') then o.removeFn(nm, zoneSel) end
+            ImGui.SameLine(); ImGui.Text(tostring(nm))
+            ImGui.PopID()
+        end
+    end
+    ImGui.EndChild()
+end
+
 function UI.drawControlTab()
     if not ImGui.BeginTabItem('Control') then return end
     accent(GOLD, 'Combat Mode')
@@ -13992,98 +14137,7 @@ function UI.drawControlTab()
         -- One Pull / Ignore section: a Universal | <zone> toggle picks which list the
         -- add controls and the list frame below act on. Zone entries apply IN ADDITION
         -- to the Universal ones.
-        local function drawListSection(o)
-            accent(GOLD, o.title)
-            accent(MUTED, o.hint)
-
-            local zoneSel = runtime[o.scopeKey] == true
-            for idx = 1, 2 do
-                local isZone = (idx == 2)
-                local selected = (isZone == zoneSel)
-                if idx == 2 then ImGui.SameLine() end
-                if selected then
-                    ImGui.PushStyleColor(ImGuiCol.Button, 0.08, 0.32, 0.72, 1.0)
-                    ImGui.PushStyleColor(ImGuiCol.ButtonHovered, 0.12, 0.42, 0.88, 1.0)
-                    ImGui.PushStyleColor(ImGuiCol.ButtonActive, 0.06, 0.25, 0.60, 1.0)
-                end
-                local label = (isZone and curZoneName or 'Universal') .. '##' .. o.id .. 'scope' .. idx
-                if ImGui.Button(label, UI.px(isZone and 150 or 110), UI.px(22)) then
-                    runtime[o.scopeKey] = isZone
-                    zoneSel = isZone
-                end
-                if selected then ImGui.PopStyleColor(3) end
-                if ImGui.IsItemHovered() then
-                    UI.setTooltip(isZone
-                        and ('Entries for ' .. curZoneName .. ' only. Applied in addition to the Universal list.')
-                        or 'Entries that apply in every zone.')
-                end
-            end
-
-            if ImGui.Button(o.curLabel .. '##' .. o.id .. 'Cur', UI.px(170), UI.px(24)) then
-                local nm
-                pcall(function() nm = mq.TLO.Target.CleanName() end)
-                if nm and nm ~= '' then
-                    if o.stopAttack and mq.TLO.Me.Combat() then mq.cmd('/attack off') end
-                    o.addFn(nm, zoneSel)
-                else
-                    print('\ay[MCAC]\ax no target selected.')
-                end
-            end
-            ImGui.SameLine()
-            ImGui.SetNextItemWidth(UI.px(180))
-            runtime[o.inputKey] = ImGui.InputText('##' .. o.id .. 'AddInput', runtime[o.inputKey] or '')
-            ImGui.SameLine()
-            if ImGui.Button('Add##' .. o.id .. 'AddBtn') then
-                if runtime[o.inputKey] and runtime[o.inputKey] ~= '' then
-                    o.addFn(runtime[o.inputKey], zoneSel); runtime[o.inputKey] = ''
-                end
-            end
-            ImGui.SameLine()
-            local popId = 'pick_' .. o.id
-            if ImGui.Button('Pick...##' .. o.id .. 'PickBtn') then ImGui.OpenPopup(popId) end
-            if ImGui.IsItemHovered() then
-                UI.setTooltip('Choose from the NPCs currently spawned in this zone (count shown in brackets).\nClick a name to add it to the selected list; names already listed are hidden.')
-            end
-            if ImGui.BeginPopup(popId) then
-                ImGui.Text('NPCs in ' .. curZoneName .. ' -> ' .. (zoneSel and curZoneName or 'Universal'))
-                ImGui.SetNextItemWidth(UI.px(320))
-                local fk = o.id .. 'PickFilter'
-                runtime[fk] = ImGui.InputText('##' .. o.id .. 'PickFilterInput', runtime[fk] or '')
-                local filt = (runtime[fk] or ''):lower()
-                local listed = {}
-                for _, n in ipairs(o.uniList() or {}) do listed[n] = true end
-                for _, n in ipairs(runtime.zoneListFor(runtime[o.storeKey]) or {}) do listed[n] = true end
-                if ImGui.BeginChild('##' .. o.id .. 'PickList', UI.px(320), UI.px(220), true) then
-                    local shown = 0
-                    for _, e in ipairs(runtime.zoneNpcNames()) do
-                        if not listed[e.name] and (filt == '' or e.name:lower():find(filt, 1, true)) then
-                            shown = shown + 1
-                            local lbl = string.format('%s (%d)##%s_%s', e.name, e.count, o.id, e.name)
-                            if ImGui.Selectable(lbl, false, (ImGuiSelectableFlags and ImGuiSelectableFlags.DontClosePopups) or 0) then
-                                o.addFn(e.name, zoneSel)
-                            end
-                        end
-                    end
-                    if shown == 0 then ImGui.TextDisabled('(no matching NPCs)') end
-                end
-                ImGui.EndChild()
-                ImGui.EndPopup()
-            end
-
-            local list = zoneSel and (runtime.zoneListFor(runtime[o.storeKey]) or {}) or (o.uniList() or {})
-            if ImGui.BeginChild(o.id .. 'Frame', 0, UI.px(90), true) then
-                if #list == 0 then
-                    ImGui.TextDisabled(zoneSel and ('(nothing listed for ' .. curZoneName .. ')') or o.emptyText)
-                end
-                for i, nm in ipairs(list) do
-                    ImGui.PushID(o.id .. (zoneSel and '_z' or '_u') .. i)
-                    if ImGui.Button('x') then o.removeFn(nm, zoneSel) end
-                    ImGui.SameLine(); ImGui.Text(tostring(nm))
-                    ImGui.PopID()
-                end
-            end
-            ImGui.EndChild()
-        end
+        local function drawListSection(o) return UI.drawListSection(o, curZoneName) end
 
         drawListSection({
             id = 'pull', title = 'NPCs to Pull (Include List)',
@@ -14101,6 +14155,27 @@ function UI.drawControlTab()
             uniList = function() return runtime.ignoreList end,
             addFn = runtime.addIgnore, removeFn = runtime.removeIgnore,
         })
+    end
+
+    -- Kill adds first (Manual and Puller)
+    if ctrl.mode == 'Manual' or ctrl.mode == 'Puller' then
+        accent(GOLD, 'Kill Adds First')
+        local addsFirst = ImGui.Checkbox('Kill adds first##killAddsFirst', ctrl.kill_adds_first == true)
+        if addsFirst ~= (ctrl.kill_adds_first == true) then
+            ctrl.kill_adds_first = addsFirst
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('A hostile that newly appears on your Extended Target window mid-fight is an add: MCAC switches to it\n(lowest level first, nearest on a tie), kills every add, then returns to the original target.\nMobs already on XTarget when the fight began are not adds. A target you pick yourself wins while\n"Respect my target changes" is on. Puller only acts once the pull is home (Fighting).\nA cast in progress keeps its target and finishes.\nAdds farther than Max XTarget Chase Range are left alone until they come within it.')
+        end
+        UI.drawListSection({
+            id = 'adds', title = 'Kill Adds First: Only For These NPCs',
+            hint = 'Turns Kill adds first on while any of these names is on your XTarget, even with the box above unchecked.',
+            scopeKey = 'addsScopeZone', inputKey = 'addsInput', storeKey = 'zoneAdds',
+            curLabel = 'Add Current Target', emptyText = '(none listed)',
+            uniList = function() return runtime.addsList end,
+            addFn = runtime.addAddsList, removeFn = runtime.removeAddsList,
+        }, (runtime.curZoneShort() and runtime.zoneNameCached) or runtime.curZoneShort() or '?')
     end
 
     -- Assist Mode Contextual Controls
@@ -25028,6 +25103,122 @@ function runtime.checkAggroSwitch()
     return false
 end
 
+-- A cast in progress keeps the target it began on, so let go of any hold on it
+-- (and of the target to restore afterwards) before changing target.
+function runtime.releaseCastTarget()
+    runtime.restoreTargetId = nil
+    castTracker.releaseTargetId = nil
+    castTracker.releaseAttack = false
+    castTracker.targetRequired = false
+    if isCastingOrStarting() then castTracker.targetReleased = true end
+    return true
+end
+
+-- "Kill adds first" (Manual and Puller). A hostile that newly shows on the
+-- Extended Target window during a fight is an add. Mobs already there when
+-- the fight began are the baseline. Returns true while it is handling adds,
+-- so the ordinary aggro switch stays out of its way.
+function runtime.killAddsFirst()
+    local hasList = #(runtime.addsList or {}) > 0
+        or #(runtime.zoneListFor(runtime.zoneAdds) or {}) > 0
+    local active = ctrl.running and (ctrl.kill_adds_first == true or hasList)
+        and (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')
+    local st = runtime.addsState
+    if not active then
+        if st then runtime.addsState = nil end
+        return false
+    end
+    local live, liveIds = {}, {}
+    local triggered = ctrl.kill_adds_first == true
+    for _, row in ipairs(runtime.xtSnapshot().rows) do
+        if row.hostile and not row.ignored and not row.unreachable
+            and not isGroupOrRaidMember(row.id) and not isSpawnPetOrPlayer(row.id) then
+            live[#live + 1] = row.id
+            liveIds[row.id] = true
+            if not triggered and hasList and runtime.addsListMatches(row.name) then triggered = true end
+        end
+    end
+    if #live == 0 then
+        runtime.addsState = nil
+        return false
+    end
+    if not st then
+        st = { known = {}, adds = {}, returnId = nil, lastAt = 0 }
+        for _, id in ipairs(live) do st.known[id] = true end
+        runtime.addsState = st
+        return false
+    end
+    for _, id in ipairs(live) do
+        if not st.known[id] then
+            st.known[id] = true
+            st.adds[id] = true
+            print(string.format('\ay[MCAC]\ax Add: %s (#%d, level %s).',
+                tostring(mq.TLO.Spawn(id).CleanName()), id, tostring(mq.TLO.Spawn(id).Level())))
+        end
+    end
+    for id in pairs(st.adds) do
+        if not liveIds[id] then st.adds[id] = nil end
+    end
+    if not triggered then return false end
+    if ctrl.mode == 'Puller' and runtime.pullState ~= 'FIGHTING' then return false end
+    if runtime.heldTarget and runtime.heldTarget() then return false end
+    if runtime.forcedTargetId() then return false end
+
+    local curId = mq.TLO.Target.ID() or 0
+    local best, bestLvl, bestDist = 0, 9999, 9999
+    local range = tonumber(ctrl.xtar_nav_dist) or 150
+    for id in pairs(st.adds) do
+        local lvl, d = 0, 9999
+        pcall(function()
+            lvl = tonumber(mq.TLO.Spawn(id).Level()) or 0
+            d = mq.TLO.Spawn(id).Distance3D() or 9999
+        end)
+        -- an add beyond Max XTarget Chase Range waits; stay where we are
+        if d <= range and (lvl < bestLvl or (lvl == bestLvl and (d < bestDist or (id == curId and d == bestDist)))) then
+            best, bestLvl, bestDist = id, lvl, d
+        end
+    end
+
+    if best == 0 then -- every add is dead: back to what we were fighting
+        local rid = st.returnId
+        st.returnId = nil
+        if rid and rid ~= curId and liveIds[rid] and isSpawnAlive(rid) and runtime.releaseCastTarget()
+            and runtime.setTarget(rid) then
+            stopMoving()
+            pursuit.id = 0
+            pursuit.lastNavTargetId = 0
+            mq.cmd('/face fast')
+            if ctrl.mode == 'Puller' then runtime.pullTargetId = rid end
+            print('\ay[MCAC]\ax Adds dead -> back to ' .. tostring(mq.TLO.Target.CleanName()))
+        end
+        return false
+    end
+
+    if curId == best then return true end
+    -- already on an add of the same level: stay, do not shuffle between them
+    if st.adds[curId] then
+        local clvl = 0
+        pcall(function() clvl = tonumber(mq.TLO.Spawn(curId).Level()) or 0 end)
+        if clvl <= bestLvl then return true end
+    end
+    if os.clock() - st.lastAt < 1.0 then return true end
+    st.lastAt = os.clock()
+    if curId > 0 and not st.adds[curId] and liveIds[curId] and not st.returnId then
+        st.returnId = curId
+    end
+    runtime.releaseCastTarget()
+    if runtime.setTarget(best) then
+        stopMoving()
+        pursuit.id = 0
+        pursuit.lastNavTargetId = 0
+        mq.cmd('/face fast')
+        if ctrl.mode == 'Puller' then runtime.pullTargetId = best end
+        print(string.format('\ay[MCAC]\ax Kill adds first -> %s (level %s).',
+            tostring(mq.TLO.Target.CleanName()), tostring(bestLvl)))
+    end
+    return true
+end
+
 runtime.fullStop = function()
     stopMoving()
     if not ctrl.running and mq.TLO.Me.Combat() then mq.cmd('/attack off') end
@@ -25804,7 +25995,8 @@ local function combatTick()
     end
 
     -- Heal dispatch holds pending group-inspection targets while still allowing emergency heals.
-    if (ctrl.mode == 'Manual' and ctrl.manual_auto_xtarget ~= false) or ctrl.mode == 'Puller' then
+    local addsBusy = runtime.killAddsFirst and runtime.killAddsFirst() or false
+    if not addsBusy and ((ctrl.mode == 'Manual' and ctrl.manual_auto_xtarget ~= false) or ctrl.mode == 'Puller') then
         checkAggroSwitch()
     end
 
