@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.1.1'
+local VERSION           = '4.2.0'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -462,6 +462,7 @@ local function defaultCtrl()
         pet_assist_at            = 100,
         pet_hold_enabled         = true,
         cast_while_moving        = false,
+        act_while_casting        = false,
         fd_restand_enabled       = false,
         fd_restand_sec           = 1.0,  -- tenths of a second
         fd_restand_wait_aggro    = false,
@@ -4261,7 +4262,7 @@ runtime.castThroughHostileTarget = castThroughHostileTarget
 -- that switched, never a leftover runtime.restoreTargetId) and never for
 -- detrimental casts. Returns true when the previous target was restored.
 function runtime.releaseTargetAfterCastStart()
-    if not ctrl or ctrl.retarget_after_cast_start ~= true then return false end
+    if not ctrl or (ctrl.retarget_after_cast_start ~= true and ctrl.act_while_casting ~= true) then return false end
     if castTracker.targetReleased == true or castTracker.releaseTargetId == nil then return false end
     if not castTracker.activeSpell or castTracker.failed then return false end
     if not isCasting() then return false end
@@ -15822,6 +15823,15 @@ function UI.drawSettingsTab()
             UI.setTooltip('For servers that allow casting spells while moving. When enabled, MCAC no longer checks whether you are moving before casting spells, AAs and clickies: it does not stop navigation, stick or movement keys first and never aborts a cast because you are in motion. Leave it off on servers where movement interrupts casting.')
         end
 
+        local awcVal = ImGui.Checkbox('Act While Casting##actWhileCasting', ctrl.act_while_casting == true)
+        if awcVal ~= (ctrl.act_while_casting == true) then
+            ctrl.act_while_casting = awcVal
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('For servers that allow moving and melee while a spell is being cast. When enabled, MCAC no longer stops everything for the length of a cast: it keeps choosing targets (including Kill adds first), moving, sticking, auto-attacking and using abilities. It still does not start another spell, AA, discipline, clickie or heal until the cast ends, and it puts your target back on the enemy once the cast has begun. Leave it off on servers where acting mid-cast interrupts the spell.')
+        end
+
         local ptVal = ImGui.Checkbox('Passthrough Targeting##passthroughTargeting', ctrl.passthrough_targeting == true)
         if ptVal ~= (ctrl.passthrough_targeting == true) then
             ctrl.passthrough_targeting = ptVal
@@ -25114,6 +25124,16 @@ function runtime.releaseCastTarget()
     return true
 end
 
+-- Why Kill adds first is not switching, for /ac adds debug. Repeats of the
+-- same reason are held back for a few seconds.
+function runtime.addsWhy(msg)
+    if not runtime.addsDebug then return end
+    local now = os.clock()
+    if runtime.addsWhyMsg == msg and now - (runtime.addsWhyAt or 0) < 4 then return end
+    runtime.addsWhyMsg, runtime.addsWhyAt = msg, now
+    print('\ao[MCAC adds]\ax ' .. msg)
+end
+
 -- "Kill adds first" (Manual and Puller). A hostile that newly shows on the
 -- Extended Target window during a fight is an add. Mobs already there when
 -- the fight began are the baseline. Returns true while it is handling adds,
@@ -25159,18 +25179,31 @@ function runtime.killAddsFirst()
     for id in pairs(st.adds) do
         if not liveIds[id] then st.adds[id] = nil end
     end
-    if not triggered then return false end
-    if ctrl.mode == 'Puller' and runtime.pullState ~= 'FIGHTING' then return false end
+    local why = runtime.addsWhy
+    if not triggered then
+        if next(st.adds) then why('adds on XTarget but off: box unchecked and no listed mob on XTarget') end
+        return false
+    end
+    if ctrl.mode == 'Puller' and runtime.pullState ~= 'FIGHTING' then
+        if next(st.adds) then why('waiting: Puller state is ' .. tostring(runtime.pullState) .. ', not FIGHTING') end
+        return false
+    end
     -- A target you already held when the adds showed up does not block them;
     -- a newer pick of yours during the add fight does.
     local held = runtime.heldTarget and runtime.heldTarget()
     if held and next(st.adds) then
         if st.heldIgnored == nil then st.heldIgnored = held end
-        if held ~= st.heldIgnored then return false end
+        if held ~= st.heldIgnored then
+            why(string.format('standing down: you picked #%d yourself after the adds appeared', held))
+            return false
+        end
     elseif not next(st.adds) then
         st.heldIgnored = nil
     end
-    if runtime.forcedTargetId() then return false end
+    if runtime.forcedTargetId() then
+        if next(st.adds) then why('waiting: a Force target from the XTarget window is in effect') end
+        return false
+    end
 
     local curId = mq.TLO.Target.ID() or 0
     local best, bestLvl, bestDist = 0, 9999, 9999
@@ -25190,6 +25223,7 @@ function runtime.killAddsFirst()
     if best == 0 then -- every add is dead: back to what we were fighting
         local rid = st.returnId
         st.returnId = nil
+        if next(st.adds) then why('every add is beyond Max XTarget Chase Range (' .. tostring(range) .. ')') end
         if rid and rid ~= curId and liveIds[rid] and isSpawnAlive(rid) and runtime.releaseCastTarget()
             and runtime.setTarget(rid) then
             stopMoving()
@@ -25209,7 +25243,7 @@ function runtime.killAddsFirst()
         pcall(function() clvl = tonumber(mq.TLO.Spawn(curId).Level()) or 0 end)
         if clvl <= bestLvl then return true end
     end
-    if os.clock() - st.lastAt < 1.0 then return true end
+    if os.clock() - st.lastAt < 1.0 then why('waiting: switched less than a second ago'); return true end
     st.lastAt = os.clock()
     if curId > 0 and not st.adds[curId] and liveIds[curId] and not st.returnId then
         st.returnId = curId
@@ -25221,8 +25255,10 @@ function runtime.killAddsFirst()
         pursuit.lastNavTargetId = 0
         mq.cmd('/face fast')
         if ctrl.mode == 'Puller' then runtime.pullTargetId = best end
-        print(string.format('\ay[MCAC]\ax Kill adds first -> %s (level %s).',
-            tostring(mq.TLO.Target.CleanName()), tostring(bestLvl)))
+        print(string.format('\ay[MCAC]\ax Kill adds first -> %s (level %s)%s.',
+            tostring(mq.TLO.Target.CleanName()), tostring(bestLvl), isCastingOrStarting() and ' mid-cast' or ''))
+    else
+        why(string.format('could not target add #%d', best))
     end
     return true
 end
@@ -25884,10 +25920,23 @@ local function combatTick()
 
     updatePetTracking()
 
+    -- Kill adds first runs ahead of the cast branch (which returns early) and
+    -- of the heal dispatch, so a cast or a heal never delays the switch.
+    if runtime.trace then runtime.trace('tick: kill adds first') end
+    local addsBusy = runtime.killAddsFirst and runtime.killAddsFirst() or false
+
     if runtime.trace then runtime.trace('tick: cast state') end
     local isCastingNow = isCastingOrStarting()
 
-    if isCastingNow then
+    -- Act While Casting (servers that allow moving and melee mid-cast): the
+    -- tick carries on instead of waiting for the cast bar. Only starting
+    -- another spell, AA, disc, clickie or heal waits for it to end.
+    if isCastingNow and ctrl.act_while_casting == true then
+        castTracker.wasCasting = true
+        if runtime.releaseTargetAfterCastStart then runtime.releaseTargetAfterCastStart() end
+    end
+
+    if isCastingNow and ctrl.act_while_casting ~= true then
         castTracker.wasCasting = true
         if runtime.releaseTargetAfterCastStart then runtime.releaseTargetAfterCastStart() end
         local reqTargetId = getActiveTargetRequiredCastingId()
@@ -25953,7 +26002,7 @@ local function combatTick()
         end
         mq.doevents()
         return
-    elseif castTracker.wasCasting or (castTracker and castTracker.activeSpell and castTracker.failed) then
+    elseif not isCastingNow and (castTracker.wasCasting or (castTracker and castTracker.activeSpell and castTracker.failed)) then
         castTracker.wasCasting = false
         if stickLoaded() then
             pcall(function()
@@ -25998,12 +26047,11 @@ local function combatTick()
     -- Prioritize reactive healing (spells, AAs, clickies, actions, discs)
     -- over movement, targeting, auto-attack, and offensive casting.
     -- ========================================================================
-    if runtime.processHealPriority and runtime.processHealPriority() then
+    if not isCastingNow and runtime.processHealPriority and runtime.processHealPriority() then
         return
     end
 
     -- Heal dispatch holds pending group-inspection targets while still allowing emergency heals.
-    local addsBusy = runtime.killAddsFirst and runtime.killAddsFirst() or false
     if not addsBusy and ((ctrl.mode == 'Manual' and ctrl.manual_auto_xtarget ~= false) or ctrl.mode == 'Puller') then
         checkAggroSwitch()
     end
@@ -26950,7 +26998,7 @@ local function combatTick()
     -- the first-listed AA its turn first; once it fires, its siblings see the
     -- effect timer and wait.
     if runtime.trace then runtime.trace('tick: AAs') end
-    if combatReady then
+    if combatReady and not isCastingNow then
         local wasCastingBeforeAAs = isCasting()
         for _, e in ipairs(runtime.sortedAAEntries()) do
             local name, a = e.name, e.entry
@@ -27264,6 +27312,11 @@ local function combatTick()
     end
     end
 
+    if isCastingNow then -- Act While Casting: nothing new is cast until the bar ends
+        local idle = function() end
+        categoryRunners.disciplines, categoryRunners.priority_spells = idle, idle
+        categoryRunners.clickies, categoryRunners.spells = idle, idle
+    end
     runtime.runCombatCategories(categoryRunners)
 end
 
@@ -27414,6 +27467,21 @@ local function mcacCommand(...)
     elseif cmd == 'debug' or cmd == 'debugmode' or cmd == 'diag' then
         ctrl.debug_mode = not ctrl.debug_mode
         print(string.format('\ag[MCAC]\ax Debug Mode: %s', ctrl.debug_mode and '\agENABLED (live combat telemetry)\ax' or '\arDISABLED\ax'))
+    elseif cmd == 'adds' then
+        local sub = args[2] and string.lower(args[2]) or ''
+        if sub == 'debug' then
+            local v = args[3] and string.lower(args[3]) or ''
+            if v == 'on' or v == '1' then runtime.addsDebug = true
+            elseif v == 'off' or v == '0' then runtime.addsDebug = false
+            else runtime.addsDebug = not runtime.addsDebug end
+            print('\ag[MCAC]\ax Kill adds first debug: ' .. (runtime.addsDebug and '\agON\ax' or '\arOFF\ax'))
+        else
+            local st = runtime.addsState
+            local n = 0
+            for _ in pairs(st and st.adds or {}) do n = n + 1 end
+            print(string.format('\ag[MCAC]\ax Kill adds first: %s, %d add(s) tracked. /ac adds debug [on|off] explains why it is not switching.',
+                ctrl.kill_adds_first and 'ON' or 'off (list only)', n))
+        end
     elseif cmd == 'spelllist' then
         if args[2] and string.lower(args[2]) == 'rebuild' then
             runtime.spellListRebuild = true
@@ -27465,6 +27533,7 @@ local function mcacCommand(...)
         print('  \ag/ac importbar | import\ax - Auto-populate spell lines from current spell gems')
         print('  \ag/ac debug\ax - Toggle live combat debug telemetry in chat')
         print('  \ag/ac log [on|off|path]\ax - Write all MCAC chat + debug output to a log file')
+        print('  \ag/ac adds [debug [on|off]]\ax - Kill adds first status; debug says why it is not switching')
         print('  \ag/ac spelllist [rebuild]\ax - Show, or rebuild, the spell list read from the client spells_us.txt')
         print('  \ag/ac trace [on|off]\ax - Record each step to a file, to find where a crash stops')
         print('  \ag/ac dump\ax - Write a one-shot diagnostic snapshot file (settings, state, recent log)')

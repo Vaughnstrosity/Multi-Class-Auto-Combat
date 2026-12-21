@@ -4,6 +4,12 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.2.0
+
+- **Kill adds first and casting:** the add check was skipped while a spell was being cast (and on heal ticks), so the switch could be delayed by a whole cast or missed. It now runs first, every tick; a cast in progress finishes on the target it began on.
+- **/ac adds debug (new):** `/ac adds debug on` prints a line saying why adds are tracked but MCAC is not switching to them (for example you picked a target yourself, Puller is not Fighting yet, or the adds are beyond Max XTarget Chase Range). `/ac adds` shows the current status.
+- **Act While Casting (new setting, off by default):** for servers that let you move and melee while casting. With it on, MCAC keeps choosing targets, moving, sticking, auto-attacking and using ability skills during a cast instead of waiting for the cast bar, and no longer stops nav or stick when a cast starts. It still waits for the cast to end before starting another spell, AA, discipline, clickie or heal. Leave it off where acting mid-cast interrupts the spell.
+
 ## 4.1.1
 
 - **Kill adds first fix:** it did nothing if you had targeted the raid mob yourself with Respect my target changes on (your target counted as a pick to respect). Now a target you held before the adds appeared does not stop the switch: MCAC kills the adds and goes back to it. If you pick a different target yourself during the add fight, that still wins until the adds are cleared.

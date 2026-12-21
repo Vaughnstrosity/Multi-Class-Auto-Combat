@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-20
+
+- **4.2.0 -- Kill adds first now works during casts; new Act While Casting setting; new `/ac adds debug` (`lua/mcac/init.lua`).** The add check used to be skipped on every tick where a cast was in progress (the combat tick returned early) and on heal ticks, so a switch could wait a whole cast or be missed. It now runs before the cast branch and the heal dispatch; a cast keeps the target it began on and finishes ("Kill adds first -> ... mid-cast"). `/ac adds` shows status; `/ac adds debug [on|off]` prints why adds are tracked but not switched to (box off and no listed mob, Puller not Fighting, you picked a target after the adds appeared, a Force target, all adds beyond Max XTarget Chase Range, 1 s cooldown, targeting failed). New setting **Act While Casting** (Settings, off by default) for servers that allow moving and melee mid-cast: the tick no longer stops for the cast bar and nav, stick and movement keys are left alone; targeting, movement, auto-attack and ability skills keep running, while another spell, AA, discipline, clickie, heal or pet command still waits for the cast to end. It also puts the target back on the enemy once a cast has begun (as Retarget After Cast Starts does).
+
 ## 2026-12-17
 
 - **4.1.1 -- Fix: Kill adds first no longer yields to a target you held before the adds appeared (`lua/mcac/init.lua`).** With Respect my target changes on, targeting the raid mob made it a held target and the add switch stood down, so clones were detected but never targeted. The earlier hold is now remembered and ignored; MCAC switches to the adds and returns to it afterwards. A new pick of yours during the add fight still wins until the adds are cleared.
