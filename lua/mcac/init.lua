@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.2.0'
+local VERSION           = '4.2.1'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -14167,7 +14167,7 @@ function UI.drawControlTab()
             runtime.saveLoadout(true)
         end
         if ImGui.IsItemHovered() then
-            UI.setTooltip('A hostile that newly appears on your Extended Target window mid-fight is an add: MCAC switches to it\n(lowest level first, nearest on a tie), kills every add, then returns to the original target.\nMobs already on XTarget when the fight began are not adds. A target you held before the adds appeared does not stop it;\na new pick of yours during the add fight does (with "Respect my target changes" on). Puller only acts once the pull is home (Fighting).\nA cast in progress keeps its target and finishes.\nAdds farther than Max XTarget Chase Range are left alone until they come within it.')
+            UI.setTooltip('A hostile that newly appears on your Extended Target window mid-fight is an add: MCAC switches to it\n(lowest level first, nearest on a tie), kills every add, then returns to the original target.\nMobs already on XTarget when the fight began are not adds. A target you held before the adds appeared does not stop it;\na new pick of yours during the add fight does (with "Respect my target changes" on). Puller waits only while it is out pulling (heading to the mob or dragging it home).\nA cast in progress keeps its target and finishes.\nAdds farther than Max XTarget Chase Range are left alone until they come within it.')
         end
         UI.drawListSection({
             id = 'adds', title = 'Kill Adds First: Only For These NPCs',
@@ -25184,8 +25184,11 @@ function runtime.killAddsFirst()
         if next(st.adds) then why('adds on XTarget but off: box unchecked and no listed mob on XTarget') end
         return false
     end
-    if ctrl.mode == 'Puller' and runtime.pullState ~= 'FIGHTING' then
-        if next(st.adds) then why('waiting: Puller state is ' .. tostring(runtime.pullState) .. ', not FIGHTING') end
+    -- a puller only holds off while it is out pulling (heading to the mob or
+    -- dragging it home); Idle and Fighting both mean a fight is on
+    local ps = runtime.pullState
+    if ctrl.mode == 'Puller' and (ps == 'TO_MOB' or ps == 'TO_CAMP' or ps == 'RETURNING') then
+        if next(st.adds) then why('waiting: Puller is pulling (' .. tostring(ps) .. ')') end
         return false
     end
     -- A target you already held when the adds showed up does not block them;
@@ -25230,7 +25233,7 @@ function runtime.killAddsFirst()
             pursuit.id = 0
             pursuit.lastNavTargetId = 0
             mq.cmd('/face fast')
-            if ctrl.mode == 'Puller' then runtime.pullTargetId = rid end
+            if ctrl.mode == 'Puller' then runtime.pullTargetId = rid; runtime.pullState = 'FIGHTING' end
             print('\ay[MCAC]\ax Adds dead -> back to ' .. tostring(mq.TLO.Target.CleanName()))
         end
         return false
@@ -25254,7 +25257,7 @@ function runtime.killAddsFirst()
         pursuit.id = 0
         pursuit.lastNavTargetId = 0
         mq.cmd('/face fast')
-        if ctrl.mode == 'Puller' then runtime.pullTargetId = best end
+        if ctrl.mode == 'Puller' then runtime.pullTargetId = best; runtime.pullState = 'FIGHTING' end
         print(string.format('\ay[MCAC]\ax Kill adds first -> %s (level %s)%s.',
             tostring(mq.TLO.Target.CleanName()), tostring(bestLvl), isCastingOrStarting() and ' mid-cast' or ''))
     else

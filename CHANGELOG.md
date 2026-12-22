@@ -2,6 +2,8 @@
 
 ## 2026-12-20
 
+- **4.2.1 -- Fix: Kill adds first did nothing for a Puller in Hunt mode (`lua/mcac/init.lua`).** A Puller only switched to adds while its pull state was Fighting, but in Hunt mode the state stays Idle unless you click a target, so adds were detected and never targeted (`/ac adds debug` showed "waiting: Puller state is IDLE"). It now holds off only while pulling (to the mob, dragging it home, returning); Idle and Fighting both count as a fight, and a switch marks the puller as Fighting the add.
+
 - **4.2.0 -- Kill adds first now works during casts; new Act While Casting setting; new `/ac adds debug` (`lua/mcac/init.lua`).** The add check used to be skipped on every tick where a cast was in progress (the combat tick returned early) and on heal ticks, so a switch could wait a whole cast or be missed. It now runs before the cast branch and the heal dispatch; a cast keeps the target it began on and finishes ("Kill adds first -> ... mid-cast"). `/ac adds` shows status; `/ac adds debug [on|off]` prints why adds are tracked but not switched to (box off and no listed mob, Puller not Fighting, you picked a target after the adds appeared, a Force target, all adds beyond Max XTarget Chase Range, 1 s cooldown, targeting failed). New setting **Act While Casting** (Settings, off by default) for servers that allow moving and melee mid-cast: the tick no longer stops for the cast bar and nav, stick and movement keys are left alone; targeting, movement, auto-attack and ability skills keep running, while another spell, AA, discipline, clickie, heal or pet command still waits for the cast to end. It also puts the target back on the enemy once a cast has begun (as Retarget After Cast Starts does).
 
 ## 2026-12-17

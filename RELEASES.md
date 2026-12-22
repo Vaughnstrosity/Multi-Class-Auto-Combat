@@ -4,6 +4,10 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.2.1
+
+- **Kill adds first fix for Puller Hunt:** it never switched to adds unless you had clicked a target yourself, because a Hunt puller's state stays Idle during a fight. A Puller now holds off only while it is out pulling (heading to the mob, dragging it home, returning); otherwise adds are switched to as usual.
+
 ## 4.2.0
 
 - **Kill adds first and casting:** the add check was skipped while a spell was being cast (and on heal ticks), so the switch could be delayed by a whole cast or missed. It now runs first, every tick; a cast in progress finishes on the target it began on.
