@@ -4,6 +4,11 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.3.0
+
+- **Clear to Target (new mode):** target a monster, select **Clear** (or `/ac clearto`) and press Start. MCAC remembers that spawn by ID and navigates to it, stopping to fight anything that aggros you on the way (the normal Manual fight logic, including Kill adds first) and resuming the trip once XTarget is clear. It never pulls. On arrival it clears your target and switches to Manual, so nothing is attacked unless it attacks you or you retarget. With no monster targeted it reverts to Manual and tells you to target something first. Arrival Distance slider on the Control tab; the existing med-break settings still apply. Ends with a message if the destination dies, there is no nav path, or there is no progress.
+- **Detours no longer count as "no progress":** progress is now also judged by MQ2Nav's remaining path length, so a route that first turns away from the target (around a wall, a switchback) is not abandoned. The same fix is in the normal pursuit code, whose 8-second stall timer could drop a target on such a route.
+
 ## 4.2.1
 
 - **Kill adds first fix for Puller Hunt:** it never switched to adds unless you had clicked a target yourself, because a Hunt puller's state stays Idle during a fight. A Puller now holds off only while it is out pulling (heading to the mob, dragging it home, returning); otherwise adds are switched to as usual.

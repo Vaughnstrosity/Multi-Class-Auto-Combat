@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.2.1'
+local VERSION           = '4.3.0'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -164,7 +164,7 @@ local loadout        = { gems = {}, aas = {}, discs = {}, actions = {}, clickies
 -- combat control state (Control tab). NOTE: this is the control surface; wiring it
 -- Primary Combat Modes & Submodes
 local MODES = {
-    PRIMARY       = { 'Manual', 'Puller', 'Assist' },
+    PRIMARY       = { 'Manual', 'Puller', 'Assist', 'Clear' },
     SUBMODES      = {
         Puller = { 'Hunt', 'Camp' },
         Assist = { 'Chase', 'Camp', 'Backline' },
@@ -177,6 +177,7 @@ local MODES = {
     DESC          = {
         Manual = 'Fights your current or acquired target automatically. Does not roam.',
         Puller = 'Pulling & hunting engine. Hunt roams and solo-kills; Camp pulls mobs back to set camp.',
+        Clear = 'Clear to Target: target a monster first, then select this mode. Navigates to that spawn and fights anything that aggros you on the way, then switches to Manual on arrival.',
         Assist = 'Assists the Main Assist. Chase follows MA; Camp holds camp spot; Backline is ranged/caster support.',
     },
     SUB_DESC      = {
@@ -224,7 +225,7 @@ local function sanitizeModeConfig(c)
         c.submode = 'Camp'
     end
 
-    if c.mode ~= 'Manual' and c.mode ~= 'Puller' and c.mode ~= 'Assist' then
+    if c.mode ~= 'Manual' and c.mode ~= 'Puller' and c.mode ~= 'Assist' and c.mode ~= 'Clear' then
         c.mode = 'Manual'
     end
 
@@ -11839,6 +11840,10 @@ function UI.drawWaypointAnchorEditor(idx, wp)
 end
 
 function UI.startEngine()
+    if ctrl.mode == 'Clear' then
+        runtime.clear = nil
+        if not runtime.clearArm() then runtime.clearNoTarget() end
+    end
     if ctrl.use_waypoints and ctrl.waypoints and #ctrl.waypoints > 0 then
         if not runtime.wpAnchorActive() or (not runtime.wpPatrol and not runtime.wpKeepDestination) then
             runtime.setNearestWaypoint()
@@ -11863,6 +11868,7 @@ function UI.startEngine()
 end
 
 function UI.pauseEngine()
+    runtime.clear = nil -- Clear to Target ends when paused
     runtime.wpAcquired()
     ctrl.running = false
     runtime.wasRunning = false
@@ -13340,6 +13346,34 @@ function UI.drawControlTab()
         descKey = string.format('%s:%s', ctrl.mode, ctrl.submode)
     end
     accent(MUTED, MODES.SUB_DESC[descKey] or MODES.DESC[ctrl.mode] or '')
+
+    if runtime.clear and runtime.clear.fight then
+        accent(GOLD, string.format('Clear to Target: fighting; will resume the trip to %s when clear.', runtime.clear.name))
+    end
+    if ctrl.mode == 'Clear' then
+        accent(GOLD, 'Clear to Target')
+        local cl = runtime.clear
+        if cl then
+            ImGui.Text(string.format('Destination: %s (#%d)', cl.name, cl.id))
+        else
+            accent(MUTED, 'No destination yet.')
+        end
+        if ImGui.Button('Set Destination To My Target##clearSet') then
+            if not runtime.clearArm() then runtime.clearNoTarget() end
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('Remember the monster you have targeted right now and head to it.')
+        end
+        ImGui.SetNextItemWidth(UI.px(180))
+        local arr, arrChanged = ImGui.SliderInt('Arrival Distance##clearArrive', ctrl.clear_arrive_dist or 30, 10, 100)
+        if arrChanged then
+            ctrl.clear_arrive_dist = arr
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            UI.setTooltip('Stop this far from the destination, clear your target, and switch to Manual mode.\nAnything that aggros you on the way is fought first; the trip resumes afterwards.')
+        end
+    end
 
     -- Manual Mode Contextual Controls
     if ctrl.mode == 'Manual' then
@@ -16445,6 +16479,15 @@ UI.MINI_SECTIONS = {
 -- exactly as the Control tab always did.
 function UI.applyPrimaryMode(newPrimaryMode)
     if newPrimaryMode == nil or newPrimaryMode == ctrl.mode then return false end
+    runtime.clear = nil
+    if newPrimaryMode == 'Clear' then
+        -- Needs a monster targeted right now; otherwise fall back to Manual.
+        if not runtime.clearArm() then
+            print('\ar[MCAC] Clear to Target: target a monster first, then select this mode. Using Manual mode.')
+            if ctrl.mode ~= 'Manual' then return UI.applyPrimaryMode('Manual') end
+            return false
+        end
+    end
     if ctrl.mode == 'Manual' and newPrimaryMode ~= 'Manual' then
         setManualHunterPetHold(false)
     elseif newPrimaryMode == 'Manual' then
@@ -22267,6 +22310,29 @@ function runtime.pursuitHeadway(id, d)
     return false
 end
 
+-- Straight-line distance is a poor progress measure: a route that must first
+-- turn away from the goal (around a wall, up a ramp) looks like no progress.
+-- MQ2Nav's remaining path length does shrink along such a route. `st` is a
+-- caller-owned table; sampled at most once a second. Returns true when the
+-- remaining path got shorter by 2+ units since the last sample and we moved.
+function runtime.pathShrank(st, id)
+    local now = os.clock()
+    if st.id ~= id then st.id, st.len, st.at, st.x, st.y = id, nil, 0, nil, nil end
+    if now - (st.at or 0) < 1.0 then return false end
+    if not navLoaded() then return false end
+    st.at = now
+    local len, x, y
+    pcall(function() len = tonumber(mq.TLO.Navigation.PathLength('id ' .. id)()) end)
+    pcall(function() x, y = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()) end)
+    local shrank = false
+    if len and len > 0 and st.len and len < st.len - 2 then
+        shrank = not (x and y and st.x and st.y) or ((x - st.x) ^ 2 + (y - st.y) ^ 2) >= 2.25
+    end
+    if len and len > 0 then st.len = len end
+    st.x, st.y = x, y
+    return shrank
+end
+
 function runtime.moveToward(id, dist, followOnly)
     if runtime.feignHold and runtime.feignHold() then return false end
     local NAV_CONST = pursuit.NAV_CONST
@@ -22351,6 +22417,7 @@ function runtime.moveToward(id, dist, followOnly)
     -- for as long as we're genuinely climbing.
     if pursuit.id ~= id then
         pursuit.id = id; pursuit.bestDist = d; pursuit.improvedAt = os.clock()
+        pursuit.pathSample = nil
         pursuit.navStalls = 0; pursuit.wasNavActive = false
         pursuit.lastLoSAt = 0
         if pursuit.stallRecoveryId ~= id then
@@ -22366,6 +22433,15 @@ function runtime.moveToward(id, dist, followOnly)
         pursuit.improvedAt = os.clock()
         pursuit.navStalls = 0
         pursuit.stallRecoveryCount = 0
+    end
+    -- A route that bends away from the target still shortens its path.
+    if isMoveActive() then
+        pursuit.pathSample = pursuit.pathSample or {}
+        if runtime.pathShrank(pursuit.pathSample, id) then
+            pursuit.improvedAt = os.clock()
+            pursuit.navStalls = 0
+            pursuit.stallRecoveryCount = 0
+        end
     end
 
     local losNow = hasLoS(id)
@@ -25783,6 +25859,132 @@ function runtime.syncStickAutoPause()
     end
 end
 
+-- ============================================================================
+-- Clear to Target mode. runtime.clear = {id, name, fight, quietAt, ...}.
+-- Mode 'Clear' travels (/nav id) to the remembered spawn. When a hostile shows
+-- up on XTarget the mode flips to Manual (fight = true) so the normal Manual
+-- fight logic runs; once XTarget has been clear for a moment it flips back and
+-- the trip resumes. On arrival the target is cleared and the mode stays Manual.
+-- ============================================================================
+function runtime.clearArm()
+    local ok = false
+    pcall(function()
+        local t = mq.TLO.Target
+        if t() and t.Type() == 'NPC' and not t.Dead() then
+            local id = t.ID() or 0
+            if id > 0 then
+                runtime.clear = { id = id, name = t.CleanName() or '?', fight = false }
+                ok = true
+            end
+        end
+    end)
+    if ok then
+        print(string.format('\ag[MCAC]\ax Clear to Target: heading to %s (#%d); fights anything that aggros you on the way.',
+            runtime.clear.name, runtime.clear.id))
+    end
+    return ok
+end
+
+function runtime.clearNoTarget()
+    runtime.clear = nil
+    print('\ar[MCAC] Clear to Target: target a monster first, then select this mode. Reverting to Manual mode.')
+    if ctrl.mode ~= 'Manual' then UI.applyPrimaryMode('Manual') end
+end
+
+function runtime.clearFinish(msg, clearTgt)
+    runtime.clear = nil
+    stopMoving('clear to target: done')
+    if clearTgt then clearTarget() end
+    print('\ay[MCAC]\ax ' .. msg)
+    if ctrl.mode ~= 'Manual' then UI.applyPrimaryMode('Manual') end
+end
+
+-- Returns true when this tick was fully handled (travelling).
+function runtime.clearTick(isCastingNow)
+    local c = runtime.clear
+    if ctrl.mode == 'Clear' then
+        if not c then
+            if not runtime.clearArm() then runtime.clearNoTarget(); return false end
+            c = runtime.clear
+        end
+    elseif not (c and c.fight and ctrl.mode == 'Manual') then
+        runtime.clear = nil
+        return false
+    end
+
+    if not isSpawnAlive(c.id) then
+        runtime.clearFinish(string.format('Clear to Target: %s is gone or dead. Switched to Manual.', c.name), true)
+        return false
+    end
+
+    if runtime.countNPCXtarget() > 0 then
+        c.quietAt = nil
+        if ctrl.mode == 'Clear' then
+            ctrl.mode = 'Manual'
+            c.fight = true
+            stopMoving('clear to target: aggro')
+            print('\ay[MCAC]\ax Clear to Target: aggro on the way -- fighting, will resume the trip when clear.')
+        end
+        return false
+    end
+
+    local now = os.clock()
+    if c.fight then
+        c.quietAt = c.quietAt or now
+        if now - c.quietAt < 1.5 then return false end
+        c.fight, c.quietAt = false, nil
+        c.bestDist, c.progressAt, c.navAt, c.ps = nil, nil, 0, nil
+        ctrl.mode = 'Clear'
+        print(string.format('\ag[MCAC]\ax Clear to Target: clear -- resuming the trip to %s.', c.name))
+    end
+
+    if isCastingNow then return true end
+
+    local dist = distToId(c.id)
+    local arrive = tonumber(ctrl.clear_arrive_dist) or 30
+    if dist >= 0 and dist <= arrive then
+        runtime.clearFinish(string.format('Clear to Target: arrived at %s. Target cleared, switched to Manual.', c.name), true)
+        return false
+    end
+
+    if not navLoaded() then
+        runtime.clearFinish('Clear to Target: MQ2Nav is not loaded, cannot travel. Switched to Manual.', false)
+        return false
+    end
+
+    -- No progress (straight-line distance or remaining path length) for 30 s of actual travel (time spent resting or fighting does not count).
+    if not c.lastTickAt or now - c.lastTickAt > 3 then c.progressAt = now end
+    c.lastTickAt = now
+    if not c.bestDist or dist < c.bestDist - 3 then c.bestDist = dist; c.progressAt = now end
+    -- A route that bends away from the target still shortens its remaining path.
+    c.ps = c.ps or {}
+    if runtime.pathShrank(c.ps, c.id) then c.progressAt = now end
+    if now - (c.progressAt or now) > 30 then
+        runtime.clearFinish(string.format('Clear to Target: no progress toward %s -- giving up. Switched to Manual.', c.name), false)
+        return false
+    end
+
+    local navActive = false
+    pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
+    if not navActive and now - (c.navAt or 0) >= 1.0 then
+        local hasPath = false
+        pcall(function() hasPath = mq.TLO.Navigation.PathExists('id ' .. c.id)() end)
+        if not hasPath then
+            c.noPath = (c.noPath or 0) + 1
+            if c.noPath >= 5 then
+                runtime.clearFinish(string.format('Clear to Target: no path to %s. Switched to Manual.', c.name), false)
+                return false
+            end
+            return true
+        end
+        c.noPath = 0
+        c.navAt = now
+        if isSitting() then mq.cmd('/stand') end
+        mq.cmdf('/nav id %d distance=%d', c.id, math.max(5, arrive - 5))
+    end
+    return true
+end
+
 local function combatTick()
     if runtime.trace then runtime.trace('tick: start') end
     runtime.wpBeginTick()
@@ -26051,6 +26253,11 @@ local function combatTick()
     -- over movement, targeting, auto-attack, and offensive casting.
     -- ========================================================================
     if not isCastingNow and runtime.processHealPriority and runtime.processHealPriority() then
+        return
+    end
+
+    -- Clear to Target: travel to the remembered spawn unless something has aggro.
+    if (ctrl.mode == 'Clear' or runtime.clear) and runtime.clearTick(isCastingNow) then
         return
     end
 
@@ -27384,6 +27591,7 @@ local function setMcacMode(arg1, arg2)
     ctrl.mode = newMode
     ctrl.submode = newSubmode
     if modeChanged then
+        runtime.clear = nil
         -- A mid-pull mode switch used to leave nav running toward the old mob
         -- and a stale pullState suppressing auto-attack / holding pets.
         stopMoving()
@@ -27470,6 +27678,18 @@ local function mcacCommand(...)
     elseif cmd == 'debug' or cmd == 'debugmode' or cmd == 'diag' then
         ctrl.debug_mode = not ctrl.debug_mode
         print(string.format('\ag[MCAC]\ax Debug Mode: %s', ctrl.debug_mode and '\agENABLED (live combat telemetry)\ax' or '\arDISABLED\ax'))
+    elseif cmd == 'clearto' then
+        local sub = args[2] and string.lower(args[2]) or ''
+        if sub == 'off' or sub == 'stop' then
+            runtime.clear = nil
+            stopMoving('clear to target: stopped')
+            if ctrl.mode == 'Clear' then UI.applyPrimaryMode('Manual') end
+            print('\ag[MCAC]\ax Clear to Target stopped.')
+        elseif ctrl.mode == 'Clear' then
+            if not runtime.clearArm() then runtime.clearNoTarget() end
+        else
+            UI.applyPrimaryMode('Clear')
+        end
     elseif cmd == 'adds' then
         local sub = args[2] and string.lower(args[2]) or ''
         if sub == 'debug' then
@@ -27576,6 +27796,7 @@ local function mcacCommand(...)
         print('  \ag/ac pausezone [on|off]\ax - Toggle automatic script pause when zoning (default: on)')
         print('  \ag/ac fov [50-150|on|off]\ax - Set camera FOV and toggle maintain on zone')
         print('  \ag/ac winpos [save|restore|reset]\ax - Save or restore window positions & layout')
+        print('  \ag/ac clearto [off]\ax - Clear to Target: travel to your current target, fighting anything that aggros you on the way')
         print(
             '  \ag/ac <mode> [submode]\ax - Switch combat mode (manual, puller [hunt|camp], assist [chase|camp|backline])')
         print('  \ag/mcacrun\ax - Quick keybind command to toggle run/pause')

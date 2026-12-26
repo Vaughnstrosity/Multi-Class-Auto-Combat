@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-26
+
+- **4.3.0 -- New: Clear to Target mode; path-length progress check (`lua/mcac/init.lua`).** New primary mode **Clear**. With a monster targeted, selecting it (or `/ac clearto`, or Start while in Clear) remembers the spawn ID and runs `/nav id` toward it. A hostile on XTarget flips the mode to Manual so the normal fight logic runs (Kill adds first included); after 1.5 s clear it flips back and resumes. On arrival (Arrival Distance, default 30) the target is cleared and the mode becomes Manual. No target when selecting or starting reverts to Manual with an error. Ends with a message and Manual if the destination dies, there is no path (5 checks), MQ2Nav is missing, or there is no progress for 30 s of travel. `/ac clearto off` cancels. New `runtime.pathShrank` treats a shrinking MQ2Nav `PathLength` as progress; used by Clear and by `runtime.moveToward`'s 8 s pursuit stall timer, which judged progress by straight-line distance only and could drop a target whose route bends away first.
+
 ## 2026-12-20
 
 - **4.2.1 -- Fix: Kill adds first did nothing for a Puller in Hunt mode (`lua/mcac/init.lua`).** A Puller only switched to adds while its pull state was Fighting, but in Hunt mode the state stays Idle unless you click a target, so adds were detected and never targeted (`/ac adds debug` showed "waiting: Puller state is IDLE"). It now holds off only while pulling (to the mob, dragging it home, returning); Idle and Fighting both count as a fight, and a switch marks the puller as Fighting the add.
