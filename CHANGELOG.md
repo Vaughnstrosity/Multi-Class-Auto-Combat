@@ -2,6 +2,8 @@
 
 ## 2026-12-26
 
+- **4.3.1 -- Change: Clear mode travels to a saved location (`lua/mcac/init.lua`).** Destination is `ctrl.clear_loc` (Y, X, Z as `/loc` prints; Use Target's / My Location buttons), with per-zone labelled locations (`runtime.clearLocs`, saved as `__clearLocs`; Go / X / Save Current). Selecting Clear no longer needs a target or reverts to Manual. Fights stay in Clear mode (`runtime.displayMode()`; the engine runs as Manual meanwhile). Only arrival switches to Manual; no destination, no path (10 s), no progress (30 s) or no MQ2Nav now halt in Clear with a message until the location changes or `/ac clearto`. Nav tries `locyxz` then `locyx`. Section hidden outside Clear mode.
+
 - **4.3.0 -- New: Clear to Target mode; path-length progress check (`lua/mcac/init.lua`).** New primary mode **Clear**. With a monster targeted, selecting it (or `/ac clearto`, or Start while in Clear) remembers the spawn ID and runs `/nav id` toward it. A hostile on XTarget flips the mode to Manual so the normal fight logic runs (Kill adds first included); after 1.5 s clear it flips back and resumes. On arrival (Arrival Distance, default 30) the target is cleared and the mode becomes Manual. No target when selecting or starting reverts to Manual with an error. Ends with a message and Manual if the destination dies, there is no path (5 checks), MQ2Nav is missing, or there is no progress for 30 s of travel. `/ac clearto off` cancels. New `runtime.pathShrank` treats a shrinking MQ2Nav `PathLength` as progress; used by Clear and by `runtime.moveToward`'s 8 s pursuit stall timer, which judged progress by straight-line distance only and could drop a target whose route bends away first.
 
 ## 2026-12-20

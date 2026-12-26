@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.3.0'
+local VERSION           = '4.3.1'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -177,7 +177,7 @@ local MODES = {
     DESC          = {
         Manual = 'Fights your current or acquired target automatically. Does not roam.',
         Puller = 'Pulling & hunting engine. Hunt roams and solo-kills; Camp pulls mobs back to set camp.',
-        Clear = 'Clear to Target: target a monster first, then select this mode. Navigates to that spawn and fights anything that aggros you on the way, then switches to Manual on arrival.',
+        Clear = 'Clear to Location: pick or enter a destination on the Control tab (it can be filled from your target or your position, and saved per zone). Navigates there and fights anything that aggros you on the way (staying in Clear mode), then switches to Manual on arrival.',
         Assist = 'Assists the Main Assist. Chase follows MA; Camp holds camp spot; Backline is ranged/caster support.',
     },
     SUB_DESC      = {
@@ -685,6 +685,7 @@ local runtime = {
     zonePull = {},
     addsList = {},
     zoneAdds = {},
+    clearLocs = {},
     -- Per-spawn XTarget overrides set from the Extended Target window
     -- (session-only: spawn ids are transient). xtForceId is the one mob the
     -- engine stays on until it dies; xtIgnoreIds is a set of spawn ids the
@@ -6422,6 +6423,7 @@ function runtime.loadAll()
     runtime.pullList = {}
     runtime.addsList = {}
     runtime.zoneAdds = {}
+    runtime.clearLocs = {}
     local t = nil
     if myName then
         local path = runtime.loadoutFilePath()
@@ -6466,6 +6468,7 @@ function runtime.loadAll()
     if type(ALLDATA.__pullList) == 'table' then runtime.pullList = ALLDATA.__pullList end
     if type(ALLDATA.__addsList) == 'table' then runtime.addsList = ALLDATA.__addsList end
     if type(ALLDATA.__zoneAdds) == 'table' then runtime.zoneAdds = ALLDATA.__zoneAdds end
+    if type(ALLDATA.__clearLocs) == 'table' then runtime.clearLocs = ALLDATA.__clearLocs end
     if type(ALLDATA.__zoneIgnore) == 'table' then runtime.zoneIgnore = ALLDATA.__zoneIgnore end
     if type(ALLDATA.__zonePull) == 'table' then runtime.zonePull = ALLDATA.__zonePull end
     if type(ALLDATA.__zoneHazards) == 'table' then ctrl.zone_hazards = ALLDATA.__zoneHazards end
@@ -6519,6 +6522,7 @@ runtime.saveLoadout = function(silent, force)
     ALLDATA.__pullList = runtime.pullList
     ALLDATA.__addsList = runtime.addsList
     ALLDATA.__zoneAdds = runtime.zoneAdds
+    ALLDATA.__clearLocs = runtime.clearLocs
     ALLDATA.__zoneIgnore = runtime.zoneIgnore
     ALLDATA.__zonePull = runtime.zonePull
     ALLDATA.__zoneHazards = ctrl.zone_hazards
@@ -7396,7 +7400,7 @@ local function loadoutSig()
         if k ~= 'current_waypoint_idx' and k ~= 'waypoint_direction' then
             local v = ctrl[k]
             if type(v) == 'table' then
-                if k == 'camp_loc' or k == 'hunter_combat_loc' then
+                if k == 'camp_loc' or k == 'hunter_combat_loc' or k == 'clear_loc' then
                     ctrlParts[#ctrlParts + 1] = string.format('%s=%.1f,%.1f,%.1f', k, v.x or 0, v.y or 0, v.z or 0)
                 elseif k == 'pull_con_filter' then
                     local conStr = {}
@@ -7421,6 +7425,16 @@ local function loadoutSig()
     if runtime.ignoreList then p[#p + 1] = 'ignore:' .. table.concat(runtime.ignoreList, ',') end
     if runtime.pullList then p[#p + 1] = 'pull:' .. table.concat(runtime.pullList, ',') end
     if runtime.addsList then p[#p + 1] = 'adds:' .. table.concat(runtime.addsList, ',') end
+    do
+        local zs = {}
+        for z in pairs(runtime.clearLocs or {}) do zs[#zs + 1] = z end
+        table.sort(zs)
+        for _, z in ipairs(zs) do
+            for _, e in ipairs(runtime.clearLocs[z]) do
+                p[#p + 1] = string.format('zclr:%s=%s,%.1f,%.1f,%.1f', z, tostring(e.label), e.x or 0, e.y or 0, e.z or 0)
+            end
+        end
+    end
     for _, pair in ipairs({ { 'zignore:', runtime.zoneIgnore }, { 'zpull:', runtime.zonePull }, { 'zadds:', runtime.zoneAdds } }) do
         local zkeys = {}
         for zs in pairs(pair[2] or {}) do zkeys[#zkeys + 1] = zs end
@@ -11840,10 +11854,7 @@ function UI.drawWaypointAnchorEditor(idx, wp)
 end
 
 function UI.startEngine()
-    if ctrl.mode == 'Clear' then
-        runtime.clear = nil
-        if not runtime.clearArm() then runtime.clearNoTarget() end
-    end
+    if ctrl.mode == 'Clear' then runtime.clear = nil end -- re-armed on the next tick
     if ctrl.use_waypoints and ctrl.waypoints and #ctrl.waypoints > 0 then
         if not runtime.wpAnchorActive() or (not runtime.wpPatrol and not runtime.wpKeepDestination) then
             runtime.setNearestWaypoint()
@@ -11947,7 +11958,7 @@ function UI.drawActionControls()
     UI.drawBurnButton('##btnBurn', 130, 24)
 
     ImGui.SameLine(0, UI.px(14))
-    local modeStr = ctrl.mode or 'Manual'
+    local modeStr = runtime.displayMode() or 'Manual'
     if MODES.SUBMODES[ctrl.mode] and ctrl.submode then
         modeStr = string.format('%s (%s)', ctrl.mode, ctrl.submode)
     end
@@ -12213,7 +12224,7 @@ function UI.drawStatusTab()
 
         -- Column 2: Active Mode
         ImGui.TableNextColumn()
-        local modeStr = ctrl.mode or 'Manual'
+        local modeStr = runtime.displayMode() or 'Manual'
         if MODES.SUBMODES[ctrl.mode] and ctrl.submode then
             modeStr = string.format('%s (%s)', ctrl.mode, ctrl.submode)
         end
@@ -13345,27 +13356,46 @@ function UI.drawControlTab()
     if MODES.SUBMODES[ctrl.mode] then
         descKey = string.format('%s:%s', ctrl.mode, ctrl.submode)
     end
-    accent(MUTED, MODES.SUB_DESC[descKey] or MODES.DESC[ctrl.mode] or '')
+    accent(MUTED, MODES.SUB_DESC[descKey] or MODES.DESC[runtime.displayMode()] or '')
 
-    if runtime.clear and runtime.clear.fight then
-        accent(GOLD, string.format('Clear to Target: fighting; will resume the trip to %s when clear.', runtime.clear.name))
-    end
-    if ctrl.mode == 'Clear' then
-        accent(GOLD, 'Clear to Target')
-        local cl = runtime.clear
-        if cl then
-            ImGui.Text(string.format('Destination: %s (#%d)', cl.name, cl.id))
-        else
-            accent(MUTED, 'No destination yet.')
+    if runtime.displayMode() == 'Clear' then
+        accent(GOLD, 'Clear to Location')
+        local cl = ctrl.clear_loc
+        local rc = runtime.clear
+        if rc and rc.fight then
+            accent(GOOD, 'Fighting -- the trip resumes when clear.')
+        elseif rc and rc.halt then
+            accent(WARN, 'Waiting: ' .. tostring(rc.halt))
         end
-        if ImGui.Button('Set Destination To My Target##clearSet') then
-            if not runtime.clearArm() then runtime.clearNoTarget() end
+        if not runtime.clearLocText then
+            runtime.clearLocText = cl and string.format('%.1f, %.1f, %.1f', cl.y, cl.x, cl.z or 0) or ''
+        end
+        ImGui.SetNextItemWidth(UI.px(220))
+        local txt, txtChanged = ImGui.InputText('Y, X, Z (as /loc shows)##clearLocText', runtime.clearLocText, 64)
+        if txtChanged then
+            runtime.clearLocText = txt
+            local a, b, c3 = txt:match('^%s*(-?[%d%.]+)[%s,]+(-?[%d%.]+)[%s,]+(-?[%d%.]+)%s*$')
+            if a then
+                local keep = txt
+                runtime.clearUseLoc(tonumber(b), tonumber(a), tonumber(c3))
+                runtime.clearLocText = keep
+            end
         end
         if ImGui.IsItemHovered() then
-            UI.setTooltip('Remember the monster you have targeted right now and head to it.')
+            UI.setTooltip('Destination for Clear mode, in the order /loc prints it: Y, X, Z.')
+        end
+        if ImGui.Button('Use Target\'s Location##clearUseTarget') then runtime.clearSetLoc('target') end
+        if ImGui.IsItemHovered() then UI.setTooltip('Fill in the destination from the coordinates of the spawn you have targeted.') end
+        ImGui.SameLine()
+        if ImGui.Button('Use My Location##clearUseHere') then runtime.clearSetLoc('here') end
+        ImGui.SameLine()
+        if ImGui.Button('Forget##clearForget') then
+            ctrl.clear_loc = nil
+            runtime.clearLocChanged()
+            runtime.saveLoadout(true)
         end
         ImGui.SetNextItemWidth(UI.px(180))
-        local arr, arrChanged = ImGui.SliderInt('Arrival Distance##clearArrive', ctrl.clear_arrive_dist or 30, 10, 100)
+        local arr, arrChanged = ImGui.SliderInt('Arrival Distance##clearArrive', ctrl.clear_arrive_dist or 10, 3, 100)
         if arrChanged then
             ctrl.clear_arrive_dist = arr
             runtime.saveLoadout(true)
@@ -13373,10 +13403,39 @@ function UI.drawControlTab()
         if ImGui.IsItemHovered() then
             UI.setTooltip('Stop this far from the destination, clear your target, and switch to Manual mode.\nAnything that aggros you on the way is fought first; the trip resumes afterwards.')
         end
+
+        accent(GOLD, 'Saved Locations (this zone)')
+        ImGui.SetNextItemWidth(UI.px(160))
+        runtime.clearLabelText = ImGui.InputText('Label##clearLabel', runtime.clearLabelText or '', 40)
+        ImGui.SameLine()
+        if ImGui.Button('Save Current##clearSave') then
+            if runtime.clearSaveLoc(runtime.clearLabelText) then runtime.clearLabelText = '' end
+        end
+        if ImGui.IsItemHovered() then UI.setTooltip('Save the destination above under this label for the current zone. Saving a label that already exists updates it.') end
+        local list = runtime.clearLocList(false)
+        if not list or #list == 0 then
+            accent(MUTED, '(none saved for this zone)')
+        else
+            local removeIdx
+            for idx, e in ipairs(list) do
+                local active = cl and cl.x == e.x and cl.y == e.y and (cl.z or 0) == (e.z or 0)
+                if ImGui.SmallButton('Go##clearGo' .. idx) then
+                    runtime.clearUseLoc(e.x, e.y, e.z, e.label)
+                end
+                ImGui.SameLine()
+                if ImGui.SmallButton('X##clearDel' .. idx) then removeIdx = idx end
+                ImGui.SameLine()
+                ImGui.Text(string.format('%s%s  (%.0f, %.0f, %.0f)', active and '-> ' or '', tostring(e.label), e.y, e.x, e.z or 0))
+            end
+            if removeIdx then
+                table.remove(list, removeIdx)
+                runtime.saveLoadout(true)
+            end
+        end
     end
 
     -- Manual Mode Contextual Controls
-    if ctrl.mode == 'Manual' then
+    if runtime.displayMode() == 'Manual' then
         accent(GOLD, 'Camp Location (optional)')
         if ctrl.camp_loc then
             ImGui.Text(string.format('Camp set at: %.1f, %.1f, %.1f',
@@ -16477,16 +16536,19 @@ UI.MINI_SECTIONS = {
 -- the compact window and the Control tab). Switching the primary mode
 -- resets the submode to the first one and manages the Manual pet hold,
 -- exactly as the Control tab always did.
+-- Clear to Target fights run on the Manual engine (ctrl.mode is 'Manual' while
+-- runtime.clear.fight), but the user stays in Clear: show and treat it so.
+function runtime.displayMode()
+    if runtime.clear and runtime.clear.fight and ctrl.mode == 'Manual' then return 'Clear' end
+    return ctrl.mode
+end
+
 function UI.applyPrimaryMode(newPrimaryMode)
-    if newPrimaryMode == nil or newPrimaryMode == ctrl.mode then return false end
+    if newPrimaryMode == nil or newPrimaryMode == runtime.displayMode() then return false end
     runtime.clear = nil
-    if newPrimaryMode == 'Clear' then
-        -- Needs a monster targeted right now; otherwise fall back to Manual.
-        if not runtime.clearArm() then
-            print('\ar[MCAC] Clear to Target: target a monster first, then select this mode. Using Manual mode.')
-            if ctrl.mode ~= 'Manual' then return UI.applyPrimaryMode('Manual') end
-            return false
-        end
+    if newPrimaryMode == ctrl.mode then -- leaving Clear mid-fight: the engine is already Manual
+        runtime.saveLoadout(true)
+        return true
     end
     if ctrl.mode == 'Manual' and newPrimaryMode ~= 'Manual' then
         setManualHunterPetHold(false)
@@ -16514,10 +16576,10 @@ end
 
 function UI.drawModeCombos(idSuffix, wPrimary, wSub)
     ImGui.SetNextItemWidth(wPrimary or 100)
-    local curPrimaryIdx = idxOf(MODES.PRIMARY, ctrl.mode)
+    local curPrimaryIdx = idxOf(MODES.PRIMARY, runtime.displayMode())
     local newPrimaryIdx = ImGui.Combo('##primary' .. idSuffix, curPrimaryIdx, MODES.PRIMARY)
     if ImGui.IsItemHovered() then
-        UI.setTooltip(MODES.DESC[ctrl.mode] or 'Primary combat mode (Manual, Puller, Assist).')
+        UI.setTooltip(MODES.DESC[runtime.displayMode()] or 'Primary combat mode (Manual, Puller, Assist, Clear).')
     end
     if newPrimaryIdx ~= curPrimaryIdx then
         UI.applyPrimaryMode(MODES.PRIMARY[newPrimaryIdx])
@@ -16654,7 +16716,7 @@ function UI.drawMiniHeader()
 end
 
 function UI.drawMiniActivity()
-    local modeStr = ctrl.mode or 'Manual'
+    local modeStr = runtime.displayMode() or 'Manual'
     if MODES.SUBMODES[ctrl.mode] and ctrl.submode then
         modeStr = string.format('%s / %s', ctrl.mode, ctrl.submode)
     end
@@ -22315,14 +22377,14 @@ end
 -- MQ2Nav's remaining path length does shrink along such a route. `st` is a
 -- caller-owned table; sampled at most once a second. Returns true when the
 -- remaining path got shorter by 2+ units since the last sample and we moved.
-function runtime.pathShrank(st, id)
+function runtime.pathShrank(st, id, navStr)
     local now = os.clock()
     if st.id ~= id then st.id, st.len, st.at, st.x, st.y = id, nil, 0, nil, nil end
     if now - (st.at or 0) < 1.0 then return false end
     if not navLoaded() then return false end
     st.at = now
     local len, x, y
-    pcall(function() len = tonumber(mq.TLO.Navigation.PathLength('id ' .. id)()) end)
+    pcall(function() len = tonumber(mq.TLO.Navigation.PathLength(navStr or ('id ' .. id))()) end)
     pcall(function() x, y = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()) end)
     local shrank = false
     if len and len > 0 and st.len and len < st.len - 2 then
@@ -25860,35 +25922,108 @@ function runtime.syncStickAutoPause()
 end
 
 -- ============================================================================
--- Clear to Target mode. runtime.clear = {id, name, fight, quietAt, ...}.
--- Mode 'Clear' travels (/nav id) to the remembered spawn. When a hostile shows
--- up on XTarget the mode flips to Manual (fight = true) so the normal Manual
--- fight logic runs; once XTarget has been clear for a moment it flips back and
--- the trip resumes. On arrival the target is cleared and the mode stays Manual.
+-- Clear to Target mode. ctrl.clear_loc = {x, y, z, zone} is the destination the
+-- player entered (or filled from a target / their position); runtime.clear =
+-- {fight, quietAt, ...} is the trip in progress.
+-- Mode 'Clear' travels (/nav locyxz) to the location. When a hostile shows
+-- up on XTarget the engine runs as Manual (ctrl.mode 'Manual', fight = true;
+-- runtime.displayMode() still says Clear) so the normal fight logic runs; once
+-- XTarget has been clear for a moment it flips back and the trip resumes. On
+-- arrival the target is cleared and the mode becomes Manual.
 -- ============================================================================
-function runtime.clearArm()
-    local ok = false
-    pcall(function()
-        local t = mq.TLO.Target
-        if t() and t.Type() == 'NPC' and not t.Dead() then
-            local id = t.ID() or 0
-            if id > 0 then
-                runtime.clear = { id = id, name = t.CleanName() or '?', fight = false }
-                ok = true
-            end
-        end
-    end)
-    if ok then
-        print(string.format('\ag[MCAC]\ax Clear to Target: heading to %s (#%d); fights anything that aggros you on the way.',
-            runtime.clear.name, runtime.clear.id))
-    end
-    return ok
+function runtime.clearLocStr(withZ)
+    local l = ctrl.clear_loc
+    if not (l and l.x and l.y) then return nil end
+    if withZ == false then return string.format('locyx %.2f %.2f', l.y, l.x) end
+    return string.format('locyxz %.2f %.2f %.2f', l.y, l.x, l.z or 0)
 end
 
-function runtime.clearNoTarget()
-    runtime.clear = nil
-    print('\ar[MCAC] Clear to Target: target a monster first, then select this mode. Reverting to Manual mode.')
-    if ctrl.mode ~= 'Manual' then UI.applyPrimaryMode('Manual') end
+-- The destination changed (or the user asked to retry): drop any halt and
+-- re-plan, keeping a fight that is in progress.
+function runtime.clearLocChanged()
+    runtime.clearLocText = nil
+    local c = runtime.clear
+    if c and c.fight then
+        c.halt, c.noPathSince, c.navStr, c.bestDist, c.progressAt, c.navAt, c.ps = nil, nil, nil, nil, nil, 0, nil
+    else
+        runtime.clear = nil
+    end
+end
+
+-- Make (x, y, z) the destination. `label` is optional.
+function runtime.clearUseLoc(x, y, z, label)
+    local zone = ''
+    pcall(function() zone = mq.TLO.Zone.ShortName() or '' end)
+    ctrl.clear_loc = { x = x, y = y, z = z or 0, zone = zone, label = label }
+    runtime.clearLocChanged()
+    runtime.saveLoadout(true)
+end
+
+-- Fill the destination from the current target (kind 'target') or from where
+-- the player stands ('here'). Returns true on success.
+function runtime.clearSetLoc(kind)
+    local x, y, z
+    pcall(function()
+        local src = (kind == 'target') and mq.TLO.Target or mq.TLO.Me
+        if kind == 'target' and not src() then return end
+        x, y, z = tonumber(src.X()), tonumber(src.Y()), tonumber(src.Z())
+    end)
+    if x and y then
+        runtime.clearUseLoc(x, y, z)
+        print(string.format('\ag[MCAC]\ax Clear to Target: destination set to %.1f, %.1f, %.1f (y, x, z).', y, x, z or 0))
+        return true
+    end
+    print(kind == 'target' and '\ar[MCAC] Clear to Target: target something first to use its location.'
+        or '\ar[MCAC] Clear to Target: could not read your location.')
+    return false
+end
+
+function runtime.clearLocList(create)
+    return runtime.zoneListFor(runtime.clearLocs, create)
+end
+
+function runtime.clearSaveLoc(label)
+    local l = ctrl.clear_loc
+    if not (l and l.x and l.y) then
+        print('\ar[MCAC] Clear to Target: there is no destination to save yet.')
+        return false
+    end
+    local list = runtime.clearLocList(true)
+    if not list then return false end
+    label = tostring(label or ''):gsub('^%s+', ''):gsub('%s+$', '')
+    if label == '' then label = string.format('%.0f, %.0f, %.0f', l.y, l.x, l.z or 0) end
+    for _, e in ipairs(list) do
+        if e.label == label then e.x, e.y, e.z = l.x, l.y, l.z or 0; runtime.saveLoadout(true); return true end
+    end
+    list[#list + 1] = { label = label, x = l.x, y = l.y, z = l.z or 0 }
+    ctrl.clear_loc.label = label
+    runtime.saveLoadout(true)
+    print(string.format('\ag[MCAC]\ax Clear to Target: saved "%s" for this zone.', label))
+    return true
+end
+
+-- Returns true, or false plus the reason it cannot start.
+function runtime.clearArm()
+    local l = ctrl.clear_loc
+    local zone = ''
+    pcall(function() zone = mq.TLO.Zone.ShortName() or '' end)
+    if not (l and l.x and l.y) then return false, 'no destination is set' end
+    if l.zone and l.zone ~= '' and zone ~= '' and l.zone:lower() ~= zone:lower() then
+        return false, 'the destination is in another zone (' .. l.zone .. ')'
+    end
+    runtime.clear = { fight = false }
+    print(string.format('\ag[MCAC]\ax Clear to Target: heading to %s%.1f, %.1f, %.1f; fights anything that aggros you on the way.',
+        l.label and (l.label .. ' -- ') or '', l.y, l.x, l.z or 0))
+    return true
+end
+
+-- Stand still in Clear mode (nothing to travel to) and say why, now and then.
+function runtime.clearHalt(c, why)
+    if c.halt ~= why then
+        c.halt = why
+        stopMoving('clear to target: halted')
+        print('\ar[MCAC] Clear to Target: ' .. why .. '. Pick or enter a location on the Control tab (or /ac clearto) to try again.')
+    end
 end
 
 function runtime.clearFinish(msg, clearTgt)
@@ -25899,21 +26034,23 @@ function runtime.clearFinish(msg, clearTgt)
     if ctrl.mode ~= 'Manual' then UI.applyPrimaryMode('Manual') end
 end
 
--- Returns true when this tick was fully handled (travelling).
+-- Returns true when this tick was fully handled (travelling or waiting).
 function runtime.clearTick(isCastingNow)
     local c = runtime.clear
     if ctrl.mode == 'Clear' then
         if not c then
-            if not runtime.clearArm() then runtime.clearNoTarget(); return false end
-            c = runtime.clear
+            local ok, why = runtime.clearArm()
+            if ok then
+                c = runtime.clear
+            else
+                -- Stay in Clear mode and wait for a destination.
+                runtime.clear = { fight = false, halt = why }
+                c = runtime.clear
+                print('\ar[MCAC] Clear to Target: ' .. why .. '. Pick or enter a location on the Control tab.')
+            end
         end
     elseif not (c and c.fight and ctrl.mode == 'Manual') then
         runtime.clear = nil
-        return false
-    end
-
-    if not isSpawnAlive(c.id) then
-        runtime.clearFinish(string.format('Clear to Target: %s is gone or dead. Switched to Manual.', c.name), true)
         return false
     end
 
@@ -25923,7 +26060,7 @@ function runtime.clearTick(isCastingNow)
             ctrl.mode = 'Manual'
             c.fight = true
             stopMoving('clear to target: aggro')
-            print('\ay[MCAC]\ax Clear to Target: aggro on the way -- fighting, will resume the trip when clear.')
+            print('\ay[MCAC]\ax Clear to Target: aggro on the way -- fighting (still in Clear mode), will resume the trip when clear.')
         end
         return false
     end
@@ -25933,54 +26070,67 @@ function runtime.clearTick(isCastingNow)
         c.quietAt = c.quietAt or now
         if now - c.quietAt < 1.5 then return false end
         c.fight, c.quietAt = false, nil
-        c.bestDist, c.progressAt, c.navAt, c.ps = nil, nil, 0, nil
+        c.bestDist, c.progressAt, c.navAt, c.ps, c.navStr, c.noPathSince = nil, nil, 0, nil, nil, nil
         ctrl.mode = 'Clear'
-        print(string.format('\ag[MCAC]\ax Clear to Target: clear -- resuming the trip to %s.', c.name))
+        print('\ag[MCAC]\ax Clear to Target: clear -- resuming the trip.')
     end
 
+    if c.halt then return true end
     if isCastingNow then return true end
 
-    local dist = distToId(c.id)
-    local arrive = tonumber(ctrl.clear_arrive_dist) or 30
-    if dist >= 0 and dist <= arrive then
-        runtime.clearFinish(string.format('Clear to Target: arrived at %s. Target cleared, switched to Manual.', c.name), true)
+    local l = ctrl.clear_loc
+    if not (l and l.x and l.y) then
+        runtime.clearHalt(c, 'the destination was removed')
+        return true
+    end
+    local dist = distToLoc(l.x, l.y, l.z)
+    local arrive = tonumber(ctrl.clear_arrive_dist) or 10
+    if dist <= arrive then
+        runtime.clearFinish('Clear to Target: arrived. Target cleared, switched to Manual.', true)
         return false
     end
 
     if not navLoaded() then
-        runtime.clearFinish('Clear to Target: MQ2Nav is not loaded, cannot travel. Switched to Manual.', false)
-        return false
+        runtime.clearHalt(c, 'MQ2Nav is not loaded, cannot travel')
+        return true
     end
 
-    -- No progress (straight-line distance or remaining path length) for 30 s of actual travel (time spent resting or fighting does not count).
+    -- No progress (straight-line distance or remaining path length) for 30 s of actual travel
+    -- (time spent resting or fighting does not count).
     if not c.lastTickAt or now - c.lastTickAt > 3 then c.progressAt = now end
     c.lastTickAt = now
     if not c.bestDist or dist < c.bestDist - 3 then c.bestDist = dist; c.progressAt = now end
     -- A route that bends away from the target still shortens its remaining path.
     c.ps = c.ps or {}
-    if runtime.pathShrank(c.ps, c.id) then c.progressAt = now end
+    if runtime.pathShrank(c.ps, 'clear', c.navStr or runtime.clearLocStr()) then c.progressAt = now end
     if now - (c.progressAt or now) > 30 then
-        runtime.clearFinish(string.format('Clear to Target: no progress toward %s -- giving up. Switched to Manual.', c.name), false)
-        return false
+        runtime.clearHalt(c, 'no progress toward the destination for 30 s')
+        return true
     end
 
     local navActive = false
     pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
     if not navActive and now - (c.navAt or 0) >= 1.0 then
-        local hasPath = false
-        pcall(function() hasPath = mq.TLO.Navigation.PathExists('id ' .. c.id)() end)
-        if not hasPath then
-            c.noPath = (c.noPath or 0) + 1
-            if c.noPath >= 5 then
-                runtime.clearFinish(string.format('Clear to Target: no path to %s. Switched to Manual.', c.name), false)
-                return false
+        -- Use the first form MQ2Nav finds a path for: with the height, then without
+        -- (a height that is a little off the mesh makes the first form fail).
+        local tried = { runtime.clearLocStr(true), runtime.clearLocStr(false) }
+        c.navStr = nil
+        for _, str in ipairs(tried) do
+            local ok = false
+            pcall(function() ok = mq.TLO.Navigation.PathExists(str)() end)
+            if ok then c.navStr = str; break end
+        end
+        if not c.navStr then
+            c.noPathSince = c.noPathSince or now
+            if now - c.noPathSince >= 10 then
+                runtime.clearHalt(c, string.format('no path to the destination (MQ2Nav found none for "%s" or "%s")', tried[1], tried[2]))
             end
             return true
         end
-        c.noPath = 0
+        c.noPathSince = nil
         c.navAt = now
         if isSitting() then mq.cmd('/stand') end
-        mq.cmdf('/nav id %d distance=%d', c.id, math.max(5, arrive - 5))
+        mq.cmdf('/nav %s distance=%d', c.navStr, math.max(3, arrive - 3))
     end
     return true
 end
@@ -27683,10 +27833,12 @@ local function mcacCommand(...)
         if sub == 'off' or sub == 'stop' then
             runtime.clear = nil
             stopMoving('clear to target: stopped')
-            if ctrl.mode == 'Clear' then UI.applyPrimaryMode('Manual') end
+            if runtime.displayMode() == 'Clear' then UI.applyPrimaryMode('Manual') end
             print('\ag[MCAC]\ax Clear to Target stopped.')
-        elseif ctrl.mode == 'Clear' then
-            if not runtime.clearArm() then runtime.clearNoTarget() end
+        elseif sub == 'target' or sub == 'here' then
+            runtime.clearSetLoc(sub)
+        elseif runtime.displayMode() == 'Clear' then
+            runtime.clearLocChanged() -- retry the trip
         else
             UI.applyPrimaryMode('Clear')
         end
@@ -27796,7 +27948,7 @@ local function mcacCommand(...)
         print('  \ag/ac pausezone [on|off]\ax - Toggle automatic script pause when zoning (default: on)')
         print('  \ag/ac fov [50-150|on|off]\ax - Set camera FOV and toggle maintain on zone')
         print('  \ag/ac winpos [save|restore|reset]\ax - Save or restore window positions & layout')
-        print('  \ag/ac clearto [off]\ax - Clear to Target: travel to your current target, fighting anything that aggros you on the way')
+        print('  \ag/ac clearto [off|target|here]\ax - Clear mode: travel to the saved location (target/here = save that location first), fighting anything that aggros you on the way (no arg = select Clear / retry)')
         print(
             '  \ag/ac <mode> [submode]\ax - Switch combat mode (manual, puller [hunt|camp], assist [chase|camp|backline])')
         print('  \ag/mcacrun\ax - Quick keybind command to toggle run/pause')

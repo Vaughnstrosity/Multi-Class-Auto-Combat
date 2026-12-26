@@ -4,6 +4,14 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.3.1
+
+- **Clear mode now goes to a location, not a spawn:** enter Y, X, Z as `/loc` prints them, or press Use Target's Location / Use My Location. Selecting Clear no longer needs a target.
+- **Saved locations per zone:** give a location a label, save it, and pick it again later (Go) to clear the same dungeon repeatedly. Shared by all your characters.
+- **Clear stays in Clear:** it fights anything that aggros you on the way, still shown as Clear mode, then resumes. Only arriving switches to Manual (with your target cleared). No path, no progress or a missing MQ2Nav now print a reason and wait instead of leaving Clear mode.
+- **Path check:** MCAC tries the location with its height, then without it, and only gives up after 10 seconds without a path.
+- **Clear to Location section** shows only in Clear mode. `/ac clearto [off|target|here]`.
+
 ## 4.3.0
 
 - **Clear to Target (new mode):** target a monster, select **Clear** (or `/ac clearto`) and press Start. MCAC remembers that spawn by ID and navigates to it, stopping to fight anything that aggros you on the way (the normal Manual fight logic, including Kill adds first) and resuming the trip once XTarget is clear. It never pulls. On arrival it clears your target and switches to Manual, so nothing is attacked unless it attacks you or you retarget. With no monster targeted it reverts to Manual and tells you to target something first. Arrival Distance slider on the Control tab; the existing med-break settings still apply. Ends with a message if the destination dies, there is no nav path, or there is no progress.
