@@ -134,10 +134,18 @@ function M.merge(dataSpells, byClass)
             end
         end
         if grew then
-            table.sort(rows, function(a, b)
-                if a[2] ~= b[2] then return a[2] < b[2] end
-                return a[1] < b[1]
-            end)
+            -- Sort by level, then name. A Lua comparator costs ~10 VM
+            -- instructions per comparison and MQ2Lua pauses a script every N
+            -- instructions, so sorting tens of thousands of rows that way took
+            -- seconds. Sorting plain string keys runs in C.
+            local keyed, keys = {}, {}
+            for i, r in ipairs(rows) do
+                local k = string.format('%03d', r[2]) .. r[1]
+                keyed[k] = r
+                keys[i] = k
+            end
+            table.sort(keys)
+            for i, k in ipairs(keys) do rows[i] = keyed[k] end
         end
     end
     return added, maxLevel

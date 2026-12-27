@@ -4,6 +4,15 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 4.3.2
+
+- **/ac perf (new):** shows where MCAC spends time: main loop and combat tick, the slowest loop steps, the drawing cost of every window, start-up steps, and freezes that happen while MCAC is not running. `/ac perf reset` clears the worst-case numbers.
+- **/ac perf profile on|report|off (new):** a detailed profile of the combat tick (time per section and per function, with game commands and console output timed too). While it is on, any single call over 250 ms is printed as it happens.
+- **Less lag while moving:** MCAC asked MQ2Nav whether a path existed on every movement call, which runs MQ2Nav's pathfinder on the game thread. A found path is now reused for 2 s, and the path-length progress check (4.3.0) only runs once there has been no progress for 3 s.
+- **Unreachable mobs:** a `/nav` that ends at once without reaching the target is now counted as a stall and not re-sent every tick (at least 1.5 s apart), so a mob the mesh cannot reach is dropped within seconds.
+- **Faster start-up:** the spell list merge sorts string keys in C instead of using a Lua comparator (about 9 s down to about 0.1 s).
+- **Clear mode:** waits 3 s between path checks after one fails.
+
 ## 4.3.1
 
 - **Clear mode now goes to a location, not a spawn:** enter Y, X, Z as `/loc` prints them, or press Use Target's Location / Use My Location. Selecting Clear no longer needs a target.

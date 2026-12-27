@@ -1,5 +1,9 @@
 # MCAC Change Log
 
+## 2026-12-27
+
+- **4.3.2 -- New: `/ac perf` and `/ac perf profile`; movement and start-up speed-ups (`lua/mcac/init.lua`, `lua/mcac/spell_list.lua`).** `/ac perf [reset]` reports loop pass, combat tick, per-step, per-window draw and start-up times and freezes while MCAC is not running (gap between passes over 0.5 s). `/ac perf profile on|report|off` charges time to trace-marker sections and wraps every `runtime` function (and `print`, `mq.cmd`, `mq.cmdf`) to record calls, inclusive time and worst call; calls over 250 ms print live. `runtime.moveToward` reuses a found `PathExists('id N')` for 2 s (a PathExists runs MQ2Nav's pathfinder on the game thread) and only samples `PathLength` (`runtime.pathShrank`) once there has been no progress for 3 s. A `/nav id` is not re-sent within 1.5 s for the same target and is now expected to be running, so an instant completion counts toward the 3-stall give-up. `spell_list.merge` sorts string keys instead of with a Lua comparator. Clear mode backs off 3 s after a failed path check. Start-up steps are timed (`runtime.startTimed`).
+
 ## 2026-12-26
 
 - **4.3.1 -- Change: Clear mode travels to a saved location (`lua/mcac/init.lua`).** Destination is `ctrl.clear_loc` (Y, X, Z as `/loc` prints; Use Target's / My Location buttons), with per-zone labelled locations (`runtime.clearLocs`, saved as `__clearLocs`; Go / X / Save Current). Selecting Clear no longer needs a target or reverts to Manual. Fights stay in Clear mode (`runtime.displayMode()`; the engine runs as Manual meanwhile). Only arrival switches to Manual; no destination, no path (10 s), no progress (30 s) or no MQ2Nav now halt in Clear with a message until the location changes or `/ac clearto`. Nav tries `locyxz` then `locyx`. Section hidden outside Clear mode.

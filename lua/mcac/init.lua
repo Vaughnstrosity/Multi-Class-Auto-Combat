@@ -61,7 +61,7 @@ do
         end
     end)
 end
-local VERSION           = '4.3.1'
+local VERSION           = '4.3.2'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -7477,8 +7477,8 @@ function runtime.onCharacterChanged()
     runtime.pullState = 'IDLE'; runtime.pullTargetId = 0
     lvlMin, lvlMax = 1, (runtime.defaultLvlMax and runtime.defaultLvlMax() or 65)
     if ALLDATA[myName] then
-        runtime.applyEntry(ALLDATA[myName])
-        scanKnownDiscs()
+        runtime.startTimed('applyEntry', runtime.applyEntry, ALLDATA[myName])
+        runtime.startTimed('scanKnownDiscs', scanKnownDiscs)
     else
         runtime.adoptClasses(detectClasses(true))
         runtime.importCurrentGems() -- new character: seed the loadout from the current bar
@@ -8634,7 +8634,7 @@ function runtime.initPluginManager()
                     shouldEnable = (p.instance.defaultEnabled ~= false)
                 end
                 if shouldEnable then
-                    pm.enablePlugin(id)
+                    if runtime.startTimed then runtime.startTimed('plugin ' .. tostring(id), pm.enablePlugin, id) else pm.enablePlugin(id) end
                 else
                     if not ctrl.plugins then ctrl.plugins = {} end
                     if not ctrl.plugins[id] then ctrl.plugins[id] = {} end
@@ -8842,10 +8842,15 @@ function runtime.initPluginManager()
         for _, id in ipairs(pm.pluginOrder) do
             local p = pm.plugins[id]
             if p and p.enabled and p.status ~= 'Error' and p.instance.onDrawUI then
+                local dT0 = os.clock()
                 local ok, err = xpcall(p.instance.onDrawUI, debug.traceback)
                 if not ok then
                     pm.reportError(p, 'onDrawUI', err)
                 end
+                local dMs = (os.clock() - dT0) * 1000
+                p.drawLastMs = dMs
+                p.drawAvgMs = p.drawAvgMs and (p.drawAvgMs * 0.98 + dMs * 0.02) or dMs
+                if dMs > (p.drawMaxMs or 0) then p.drawMaxMs = dMs end
             end
         end
         pm.inDraw = false
@@ -17173,11 +17178,15 @@ end
 
 function UI.draw()
     if not open then return end
+    local dT0 = os.clock()
     if ctrl.compact then
         UI.drawMiniGui()
     else
         UI.drawFullGui()
     end
+    local dMs = (os.clock() - dT0) * 1000
+    runtime.uiDrawAvgMs = runtime.uiDrawAvgMs and (runtime.uiDrawAvgMs * 0.98 + dMs * 0.02) or dMs
+    if dMs > (runtime.uiDrawMaxMs or 0) then runtime.uiDrawMaxMs = dMs end
 end
 
 -- ============================================================================
@@ -22384,7 +22393,9 @@ function runtime.pathShrank(st, id, navStr)
     if not navLoaded() then return false end
     st.at = now
     local len, x, y
+    local plT0 = os.clock()
     pcall(function() len = tonumber(mq.TLO.Navigation.PathLength(navStr or ('id ' .. id))()) end)
+    runtime.perfNote('PathLength', plT0)
     pcall(function() x, y = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()) end)
     local shrank = false
     if len and len > 0 and st.len and len < st.len - 2 then
@@ -22497,7 +22508,7 @@ function runtime.moveToward(id, dist, followOnly)
         pursuit.stallRecoveryCount = 0
     end
     -- A route that bends away from the target still shortens its path.
-    if isMoveActive() then
+    if (os.clock() - (pursuit.improvedAt or 0)) > 3 and isMoveActive() then
         pursuit.pathSample = pursuit.pathSample or {}
         if runtime.pathShrank(pursuit.pathSample, id) then
             pursuit.improvedAt = os.clock()
@@ -22576,7 +22587,18 @@ function runtime.moveToward(id, dist, followOnly)
     if navLoaded() then
         local meshOk, meshLoaded = pcall(function() return mq.TLO.Navigation.MeshLoaded() end)
         local ok = false
-        pcall(function() ok = mq.TLO.Navigation.PathExists('id ' .. id)() end)
+        -- PathExists runs MQ2Nav's pathfinder on the game thread (it can take
+        -- tens to hundreds of milliseconds); a path that was found a moment
+        -- ago is still there, so reuse it for 2 s. A "no path" is never reused.
+        local pc = pursuit.pathOkCache
+        if pc and pc.id == id and pc.ok and (os.clock() - pc.at) < 2.0 then
+            ok = true
+        else
+            local peT0 = os.clock()
+            pcall(function() ok = mq.TLO.Navigation.PathExists('id ' .. id)() end)
+            runtime.perfNote('PathExists(id) in moveToward', peT0)
+            pursuit.pathOkCache = { id = id, at = os.clock(), ok = ok and true or false }
+        end
         if ok then
             if pursuit.meshRecoverId == id then
                 print(string.format(
@@ -22605,9 +22627,24 @@ function runtime.moveToward(id, dist, followOnly)
             end
             pursuit.wasNavActive = navActiveNow
             if pursuit.lastNavTargetId ~= id or not navActiveNow then
+                -- Each /nav makes MQ2Nav compute the whole route on the game
+                -- thread (hundreds of ms to over a second for a far target).
+                -- A nav that finished at once without getting us there (the
+                -- mob is unreachable by the mesh) was re-issued every tick:
+                -- wait between issues for the same target.
+                if pursuit.lastNavTargetId == id and (os.clock() - (pursuit.lastNavIssueAt or 0)) < 1.5 then
+                    return false
+                end
                 if runtime.moveDebug then runtime.moveDebug('nav issue', string.format('id=%d d=%.1f goal=%d', id, d, math.floor(targetDist))) end
+                local nvT0 = os.clock()
                 mq.cmdf('/nav id %d distance=%d', id, math.floor(targetDist))
+                runtime.perfNote('/nav id', nvT0)
                 pursuit.lastNavTargetId = id
+                pursuit.lastNavIssueAt = os.clock()
+                -- Expect it to be running: if it is already over on the next
+                -- tick and we are still out of range, that counts as a stall
+                -- (3 in a row, with no progress, gives up on the target).
+                pursuit.wasNavActive = true
             end
             return false
         elseif meshOk and meshLoaded and (d > effectiveArrivalDist or not losOk) then
@@ -26102,7 +26139,7 @@ function runtime.clearTick(isCastingNow)
     if not c.bestDist or dist < c.bestDist - 3 then c.bestDist = dist; c.progressAt = now end
     -- A route that bends away from the target still shortens its remaining path.
     c.ps = c.ps or {}
-    if runtime.pathShrank(c.ps, 'clear', c.navStr or runtime.clearLocStr()) then c.progressAt = now end
+    if now - (c.progressAt or now) > 3 and runtime.pathShrank(c.ps, 'clear', c.navStr or runtime.clearLocStr()) then c.progressAt = now end
     if now - (c.progressAt or now) > 30 then
         runtime.clearHalt(c, 'no progress toward the destination for 30 s')
         return true
@@ -26121,6 +26158,7 @@ function runtime.clearTick(isCastingNow)
             if ok then c.navStr = str; break end
         end
         if not c.navStr then
+            c.navAt = now + 2 -- path queries are expensive: wait 3 s between attempts
             c.noPathSince = c.noPathSince or now
             if now - c.noPathSince >= 10 then
                 runtime.clearHalt(c, string.format('no path to the destination (MQ2Nav found none for "%s" or "%s")', tried[1], tried[2]))
@@ -27842,6 +27880,25 @@ local function mcacCommand(...)
         else
             UI.applyPrimaryMode('Clear')
         end
+    elseif cmd == 'perf' then
+        local a2 = args[2] and string.lower(args[2]) or ''
+        if a2 == 'profile' then
+            local a3 = args[3] and string.lower(args[3]) or 'report'
+            if a3 == 'on' then
+                local ok, why = runtime.perfProfileStart()
+                print(ok and '\ag[MCAC]\ax profiling ON (a little slower while on). Play a minute, then /ac perf profile report; /ac perf profile off when done.'
+                    or ('\ar[MCAC]\ax ' .. tostring(why)))
+            elseif a3 == 'off' then
+                print(runtime.perfProfileStop() and '\ag[MCAC]\ax profiling OFF.' or '\ay[MCAC]\ax profiling was not on.')
+            else
+                runtime.perfProfileReport()
+            end
+        elseif a2 == 'reset' then
+            runtime.perfReset()
+            print('\ag[MCAC]\ax perf worst-case numbers reset.')
+        else
+            runtime.perfReport()
+        end
     elseif cmd == 'adds' then
         local sub = args[2] and string.lower(args[2]) or ''
         if sub == 'debug' then
@@ -27948,6 +28005,8 @@ local function mcacCommand(...)
         print('  \ag/ac pausezone [on|off]\ax - Toggle automatic script pause when zoning (default: on)')
         print('  \ag/ac fov [50-150|on|off]\ax - Set camera FOV and toggle maintain on zone')
         print('  \ag/ac winpos [save|restore|reset]\ax - Save or restore window positions & layout')
+        print('  \ag/ac perf [reset]\ax - Where MCAC spends time (main loop, combat tick, HUD window drawing); use when you have lag or low FPS')
+        print('  \ag/ac perf profile [on|report|off]\ax - Detailed profile of the combat tick: which sections and functions are slow')
         print('  \ag/ac clearto [off|target|here]\ax - Clear mode: travel to the saved location (target/here = save that location first), fighting anything that aggros you on the way (no arg = select Clear / retry)')
         print(
             '  \ag/ac <mode> [submode]\ax - Switch combat mode (manual, puller [hunt|camp], assist [chase|camp|backline])')
@@ -28661,6 +28720,206 @@ function runtime.buildDiagnosticDump()
     }
 end
 
+-- /ac perf: where MCAC's time goes. Lag comes from the main loop and combat
+-- tick (Lua work between frames); FPS drops come from the ImGui draw callbacks,
+-- which run every frame. Values are moving averages unless marked max.
+function runtime.perfReport()
+    local function f(v) return string.format('%.1f', tonumber(v) or 0) end
+    print('\ag[MCAC perf]\ax (ms; avg / worst since /ac perf reset)')
+    print(string.format('  Lua turbo: %s instructions per yield (low values slow every Lua loop; 10000+ is good)',
+        tostring(runtime.luaTurbo() or '?')))
+    local ss = {}
+    for _, e in ipairs(runtime.startupSteps or {}) do ss[#ss + 1] = e end
+    table.sort(ss, function(a, b) return a.ms > b.ms end)
+    if #ss > 0 then
+        print('  Start-up steps (slowest first):')
+        for i = 1, math.min(8, #ss) do print(string.format('    %-28s %.0f ms', ss[i].label, ss[i].ms)) end
+    end
+    print(string.format('  Main loop pass: %s avg, %s worst  (runs about every 150 ms; seconds-long passes feel like lag)',
+        f(runtime.loopPassAvgMs), f(runtime.loopPassMaxMs)))
+    print(string.format('  Combat tick: %s avg, %s worst  | event handling: %s | plugin ticks: %s',
+        f(runtime.combatTickAvgMs), f(runtime.combatTickMaxMs), f(runtime.doeventsMs), f(runtime.pluginTickMs)))
+
+    local steps = {}
+    for label, st in pairs(runtime.stepStats or {}) do steps[#steps + 1] = { label = label, avg = st.avg, max = st.max } end
+    table.sort(steps, function(a, b) return a.max > b.max end)
+    print('  Slowest loop steps (by worst case):')
+    for i = 1, math.min(5, #steps) do
+        print(string.format('    %-24s %s avg, %s worst', steps[i].label, f(steps[i].avg), f(steps[i].max)))
+    end
+
+    local pm = runtime.pluginManager
+    local rows = {}
+    local drawTotal = tonumber(runtime.uiDrawAvgMs) or 0
+    if pm and pm.plugins then
+        for _, id in ipairs(pm.pluginOrder or {}) do
+            local p = pm.plugins[id]
+            if p and p.enabled then
+                rows[#rows + 1] = { name = p.name or id, draw = p.drawAvgMs or 0, drawMax = p.drawMaxMs or 0,
+                    tick = p.avgExecMs or 0, tickMax = p.lastExecMs or 0 }
+                drawTotal = drawTotal + (p.drawAvgMs or 0)
+            end
+        end
+    end
+    table.sort(rows, function(a, b) return (a.draw + a.tick) > (b.draw + b.tick) end)
+    print(string.format('  Main MCAC window draw: %s avg, %s worst', f(runtime.uiDrawAvgMs), f(runtime.uiDrawMaxMs)))
+    print(string.format('  Freezes while MCAC was NOT running (gap between passes over 0.5 s): %d, worst %s ms, total %s ms',
+        runtime.idleStallCount or 0, f(runtime.idleStallMaxMs), f(runtime.idleStallTotalMs)))
+    print('    (these are the game or another script holding the main thread, not MCAC code)')
+    print('  Plugins / HUD windows (draw = per frame, tick = per pass):')
+    for i = 1, math.min(12, #rows) do
+        local r = rows[i]
+        print(string.format('    %-22s draw %s avg / %s worst   tick %s avg', r.name, f(r.draw), f(r.drawMax), f(r.tick)))
+    end
+    print(string.format('  Total MCAC drawing per frame: about %s ms (at 60 FPS a frame is 16.7 ms; at 30 FPS 33 ms)', f(drawTotal)))
+    local verdict
+    if drawTotal >= 4 then
+        verdict = 'Drawing is expensive: turn off the HUD windows at the top of the list (Plugins tab).'
+    elseif (runtime.loopPassAvgMs or 0) >= 100 or (runtime.combatTickAvgMs or 0) >= 50 then
+        verdict = 'The Lua work is heavy: see the slowest loop steps and plugin ticks above.'
+    else
+        verdict = 'MCAC looks light. If lag continues, look at other scripts (/lua list), other plugins, or the other client.'
+    end
+    print('  ' .. verdict)
+end
+
+-- /ac perf profile on|report|off: finds which part of the tick is slow.
+-- While on, (1) every trace marker in the main loop and combat tick charges the
+-- time since the previous marker to that marker's section, and (2) every
+-- function in the runtime table is wrapped to record call count, inclusive
+-- time and worst call. Wrapped times include the functions they call, so the
+-- outermost functions always look biggest; compare the worst-case column.
+-- Start-up step times (shown by /ac perf): runs fn and records how long it took.
+function runtime.startTimed(label, fn, ...)
+    local t0 = os.clock()
+    local function done(...)
+        runtime.startupSteps = runtime.startupSteps or {}
+        runtime.startupSteps[#runtime.startupSteps + 1] = { label = label, ms = (os.clock() - t0) * 1000 }
+        return ...
+    end
+    return done(fn(...))
+end
+
+-- Records the time of a named call in the profile (a no-op when profiling is off).
+function runtime.perfNote(name, t0)
+    local P = runtime.profile
+    if not P then return end
+    local d = (os.clock() - t0) * 1000
+    local key = '~' .. name
+    local e = P.fns[key]
+    if not e then e = { n = 0, total = 0, max = 0 }; P.fns[key] = e end
+    e.n = e.n + 1; e.total = e.total + d
+    if d > e.max then e.max = d end
+end
+
+function runtime.perfProfileStart()
+    if runtime.profile then return false, 'already on' end
+    if ctrl.crash_trace then return false, 'turn Crash Trace off first (it uses the same markers)' end
+    local P = { sections = {}, fns = {}, orig = {}, startedAt = os.clock() }
+    runtime.profile = P
+    runtime.trace = function(label)
+        local now = os.clock()
+        if P.lastLabel and not string.find(P.lastLabel, 'autosave', 1, true) then
+            local e = P.sections[P.lastLabel]
+            if not e then e = { n = 0, total = 0, max = 0 }; P.sections[P.lastLabel] = e end
+            local d = (now - P.lastT) * 1000
+            e.n = e.n + 1; e.total = e.total + d
+            if d > e.max then e.max = d end
+        end
+        P.lastLabel, P.lastT = label, now
+    end
+    local function finish(name, t0, ...)
+        local d = (os.clock() - t0) * 1000
+        local e = P.fns[name]
+        if not e then e = { n = 0, total = 0, max = 0 }; P.fns[name] = e end
+        e.n = e.n + 1; e.total = e.total + d
+        if d > e.max then e.max = d end
+        -- A slow call is reported as it happens (innermost first, since each
+        -- time includes what the call itself calls), with the section it ran in.
+        if d > 250 and (P.slowShown or 0) < 40 then
+            P.slowShown = (P.slowShown or 0) + 1
+            local pr = P.origPrint or print
+            pr(string.format('\ay[MCAC perf]\ax slow call: %s took %.0f ms (in section "%s")', name, d, tostring(P.lastLabel)))
+        end
+        return ...
+    end
+    local skip = { trace = true, loopStep = true, perfNote = true, perfReport = true, perfReset = true, perfProfileStart = true,
+        perfProfileReport = true, perfProfileStop = true, saveLoadout = false }
+    local names = {}
+    for k, v in pairs(runtime) do
+        if type(v) == 'function' and type(k) == 'string' and not skip[k] then names[#names + 1] = k end
+    end
+    for _, k in ipairs(names) do
+        local orig = runtime[k]
+        P.orig[k] = orig
+        runtime[k] = function(...) return finish(k, os.clock(), orig(...)) end
+    end
+    -- Console output and game commands are timed too (named with a ~).
+    P.origPrint, P.origCmd, P.origCmdf = _G.print, mq.cmd, mq.cmdf
+    local op, oc, ocf = P.origPrint, P.origCmd, P.origCmdf
+    _G.print = function(...) return finish('~print', os.clock(), op(...)) end
+    mq.cmd = function(...) return finish('~mq.cmd', os.clock(), oc(...)) end
+    mq.cmdf = function(...) return finish('~mq.cmdf', os.clock(), ocf(...)) end
+    return true
+end
+
+function runtime.perfProfileStop()
+    local P = runtime.profile
+    if not P then return false end
+    for k, orig in pairs(P.orig) do runtime[k] = orig end
+    if P.origPrint then _G.print = P.origPrint; mq.cmd = P.origCmd; mq.cmdf = P.origCmdf end
+    runtime.trace = nil
+    runtime.profile = nil
+    return true
+end
+
+function runtime.perfProfileReport()
+    local P = runtime.profile
+    if not P then print('\ay[MCAC]\ax profiling is off. /ac perf profile on, play for a minute, then /ac perf profile report.'); return end
+    local function top(map, by, n)
+        local rows = {}
+        for k, e in pairs(map) do rows[#rows + 1] = { k = k, n = e.n, total = e.total, max = e.max } end
+        table.sort(rows, function(a, b) return a[by] > b[by] end)
+        local out = {}
+        for i = 1, math.min(n, #rows) do out[i] = rows[i] end
+        return out
+    end
+    print(string.format('\ag[MCAC perf]\ax profile over %.0f s (ms)', os.clock() - P.startedAt))
+    print('  Sections of the main loop / combat tick (time from a marker to the next one), by total:')
+    for _, r in ipairs(top(P.sections, 'total', 10)) do
+        print(string.format('    %-30s total %8.0f   calls %5d   avg %7.1f   worst %8.1f', r.k, r.total, r.n, r.total / r.n, r.max))
+    end
+    print('  Functions by worst single call (includes what they call):')
+    for _, r in ipairs(top(P.fns, 'max', 12)) do
+        print(string.format('    %-30s worst %8.1f   total %8.0f   calls %6d', r.k, r.max, r.total, r.n))
+    end
+    local dr = {}
+    local pm2 = runtime.pluginManager
+    if pm2 and pm2.plugins then
+        for _, p in pairs(pm2.plugins) do
+            if p.enabled and (p.drawMaxMs or 0) > 0 then dr[#dr + 1] = { k = p.name or '?', max = p.drawMaxMs } end
+        end
+    end
+    dr[#dr + 1] = { k = 'Main MCAC window', max = runtime.uiDrawMaxMs or 0 }
+    table.sort(dr, function(a, b) return a.max > b.max end)
+    print('  Window draw, worst frame (reset with /ac perf reset):')
+    for i = 1, math.min(5, #dr) do print(string.format('    %-28s worst %.1f', dr[i].k, dr[i].max)) end
+    print('  Functions by total time:')
+    for _, r in ipairs(top(P.fns, 'total', 12)) do
+        print(string.format('    %-30s total %8.0f   calls %6d   worst %8.1f', r.k, r.total, r.n, r.max))
+    end
+end
+
+function runtime.perfReset()
+    runtime.loopPassMaxMs, runtime.combatTickMaxMs, runtime.uiDrawMaxMs = 0, 0, 0
+    runtime.idleStallCount, runtime.idleStallMaxMs, runtime.idleStallTotalMs = 0, 0, 0
+    runtime.stepStats = {}
+    local pm = runtime.pluginManager
+    if pm and pm.plugins then
+        for _, p in pairs(pm.plugins) do p.drawMaxMs = 0 end
+    end
+end
+
 function runtime.dumpDiagnostics(quiet)
     local ok, sections = pcall(runtime.buildDiagnosticDump)
     if not ok then
@@ -28712,7 +28971,16 @@ end
 -- so an error that repeats every pass doesn't flood the window.
 function runtime.loopStep(label, fn, ...)
     if runtime.trace then runtime.trace('step ' .. label) end
+    local sT0 = os.clock()
     local ok, err = pcall(fn, ...)
+    do
+        local sMs = (os.clock() - sT0) * 1000
+        runtime.stepStats = runtime.stepStats or {}
+        local st = runtime.stepStats[label]
+        if not st then st = { avg = sMs, max = 0 }; runtime.stepStats[label] = st end
+        st.avg = st.avg * 0.9 + sMs * 0.1
+        if sMs > st.max then st.max = sMs end
+    end
     if not ok then
         runtime.loopStepErrAt = runtime.loopStepErrAt or {}
         local nowE = os.clock()
@@ -28742,6 +29010,7 @@ function runtime.spellListLoad(force)
         return false
     end
     local cachePath = mq.configDir .. '/mcac_spells_cache.lua'
+    local slT0 = os.clock()
     local byClass = (not force) and SL.load(cachePath, size) or nil
     local from = 'cache'
     if not byClass then
@@ -28754,7 +29023,9 @@ function runtime.spellListLoad(force)
         end
         SL.save(cachePath, size, byClass)
     end
-    local added, maxLevel = SL.merge(DATA.spells, byClass)
+    runtime.startupSteps = runtime.startupSteps or {}
+    runtime.startupSteps[#runtime.startupSteps + 1] = { label = 'spell list: ' .. from, ms = (os.clock() - slT0) * 1000 }
+    local added, maxLevel = runtime.startTimed('spell list: merge', SL.merge, DATA.spells, byClass)
     runtime.spellMaxLevel = math.max(65, maxLevel)
     runtime.kindMemo = {}
     clearFilteredSpellsCache()
@@ -28834,6 +29105,17 @@ local function runMainLoop()
         -- sluggish character is almost always a pass that takes seconds, and
         -- the per-plugin timers say which part.
         local passT0 = os.clock()
+        -- Time since the previous pass ended, minus its trailing mq.delay (a
+        -- few hundred ms at most): MCAC was not running, so a long gap is the
+        -- game or another script holding the main thread.
+        if runtime.lastPassEndAt then
+            local gapMs = (passT0 - runtime.lastPassEndAt) * 1000
+            if gapMs > 500 then
+                runtime.idleStallCount = (runtime.idleStallCount or 0) + 1
+                runtime.idleStallTotalMs = (runtime.idleStallTotalMs or 0) + gapMs
+                if gapMs > (runtime.idleStallMaxMs or 0) then runtime.idleStallMaxMs = gapMs end
+            end
+        end
         local evT0 = passT0
         runtime.loopStep('doevents', mq.doevents)
         runtime.doeventsMs = (os.clock() - evT0) * 1000
@@ -28854,16 +29136,16 @@ local function runMainLoop()
                 runtime.saveLoadout(true, true)
             end
             myName = nm
-            runtime.loadAll()
-            runtime.onCharacterChanged()
+            runtime.startTimed('loadAll', runtime.loadAll)
+            runtime.startTimed('onCharacterChanged', runtime.onCharacterChanged)
             runtime.waypointsZone = nil -- new ctrl: reload this zone's route below
             if runtime.pluginManager and runtime.pluginManager.restartAll then
-                runtime.pluginManager.restartAll() -- ctrl was replaced: re-seed plugin defaults + flags
+                runtime.startTimed('restartAll (plugins)', runtime.pluginManager.restartAll) -- ctrl was replaced: re-seed plugin defaults + flags
             end
-            UI.resetTracker()
+            runtime.startTimed('resetTracker', UI.resetTracker)
             -- camp restored from a save; no map circle is drawn
-            runtime.reconcileSungBuffs()                                      -- don't re-sing bard buffs that are already up
-            reconcilePets()                                           -- don't re-summon pets that are already out
+            runtime.startTimed('reconcileSungBuffs', runtime.reconcileSungBuffs)  -- don't re-sing bard buffs that are already up
+            runtime.startTimed('reconcilePets', reconcilePets)                    -- don't re-summon pets that are already out
             runtime.lastSig = loadoutSig(); runtime.autoDirty = false -- baseline; don't save what we just loaded
             if ctrl.fov_enabled and runtime.applyFov then
                 runtime.applyFov()
@@ -28949,6 +29231,7 @@ local function runMainLoop()
             if runtime.trace then runtime.trace('combat tick done') end
             local ctMs = (os.clock() - ctT0) * 1000
             runtime.combatTickMs = ctMs
+            if ctMs > (runtime.combatTickMaxMs or 0) then runtime.combatTickMaxMs = ctMs end
             runtime.combatTickAvgMs = runtime.combatTickAvgMs and (runtime.combatTickAvgMs * 0.9 + ctMs * 0.1) or ctMs
             if not ok and err then
                 print('\ar[MCAC error]\ax combatTick failed: ' .. tostring(err))
@@ -29023,6 +29306,7 @@ local function runMainLoop()
         runtime.loopPassAvgMs = runtime.loopPassAvgMs and (runtime.loopPassAvgMs * 0.9 + passMs * 0.1) or passMs
         if passMs > (runtime.loopPassMaxMs or 0) then runtime.loopPassMaxMs = passMs end
 
+        runtime.lastPassEndAt = os.clock()
         mq.delay((runtime.feign and ctrl.fd_restand_enabled) and 30 or (memmed and 200 or 150))
     end
 end
